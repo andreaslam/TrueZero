@@ -3,7 +3,6 @@ use crate::{
     utils::TimeStampDebugger,
 };
 
-
 use crossbeam::thread;
 
 use flume::{Receiver, RecvError, Selector, Sender};
@@ -43,10 +42,10 @@ pub enum ReturnMessage {
 fn handle_new_graph(
     network: &mut Option<Net>,
     graph: Option<String>,
-    thread_name: &str,
+    _thread_name: &str,
     id: usize,
 ) {
-    debug_print!("{}: loading new net", thread_name);
+    debug_print!("{}: loading new net", _thread_name);
 
     if let Some(network) = network.take() {
         drop(network)
@@ -120,11 +119,8 @@ pub fn executor_main(
                 waiting_for_batch_debugger.record("waiting_for_batch", &thread_name);
             }
 
-            match network {
-                Some(_) => {
-                    selector = selector.recv(&handler_recv, Message::JobTensorExecutor);
-                }
-                None => (),
+            if let Some(_) = network {
+                selector = selector.recv(&handler_recv, Message::JobTensorExecutor);
             }
 
             let message = selector.wait();
