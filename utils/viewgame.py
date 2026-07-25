@@ -4,9 +4,7 @@ from lib.games import Game
 import argparse
 
 parser = argparse.ArgumentParser("View game file")
-parser.add_argument(
-    "file", help="path of game file", type=str
-)
+parser.add_argument("file", help="path of game file", type=str)
 args = parser.parse_args()
 data = DataFile.open(
     Game.find("chess"),

@@ -6,7 +6,7 @@ import network
 
 batch_size = 2048
 if torch.cuda.is_available():
-        device = "cuda"
+    device = "cuda"
 elif (
     getattr(torch.backends, "mps", None) is not None
     and torch.backends.mps.is_available()
