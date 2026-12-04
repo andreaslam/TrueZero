@@ -31,6 +31,12 @@ const CHALLENGE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const CHALLENGE_SEND_DELAY: Duration = Duration::from_secs(2);
 const CHALLENGE_RATED: bool = true;
 
+/// At most this many finished games against the same opponent within `OPPONENT_WINDOW`.
+/// Over the limit, rematches are not offered, their challenges are declined and they are not
+/// challenged.
+const MAX_GAMES_PER_OPPONENT: usize = 3;
+const OPPONENT_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 /// Clock (initial seconds, increment seconds) for each outgoing challenge, picked at random.
 const TIME_CONTROLS: [(u32, u32); 4] = [(1_800, 0), (600, 5), (180, 2), (60, 0)];
 
@@ -44,11 +50,35 @@ pub struct Bot {
     max_games: usize,
     /// Ids of the games that currently have a worker.
     games: Mutex<HashSet<String>>,
+    /// End times of recent finished games, keyed by lowercase opponent name.
+    opponent_games: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
 impl Bot {
     pub fn active_games(&self) -> usize {
         self.games.lock().unwrap().len()
+    }
+
+    /// Records a finished game against `opponent`.
+    pub fn record_game(&self, opponent: &str) {
+        self.opponent_games
+            .lock()
+            .unwrap()
+            .entry(opponent.to_lowercase())
+            .or_default()
+            .push(Instant::now());
+    }
+
+    /// Whether `opponent` already played `MAX_GAMES_PER_OPPONENT` games within `OPPONENT_WINDOW`.
+    pub fn opponent_limit_reached(&self, opponent: &str) -> bool {
+        let mut history = self.opponent_games.lock().unwrap();
+        history.retain(|_, times| {
+            times.retain(|at| at.elapsed() < OPPONENT_WINDOW);
+            !times.is_empty()
+        });
+        history
+            .get(&opponent.to_lowercase())
+            .is_some_and(|times| times.len() >= MAX_GAMES_PER_OPPONENT)
     }
 }
 
@@ -80,6 +110,7 @@ pub async fn run(
         collector,
         max_games: config.max_concurrent_games,
         games: Mutex::new(HashSet::new()),
+        opponent_games: Mutex::new(HashMap::new()),
     });
 
     let matchmaking = tokio::spawn(matchmaking_loop(Arc::clone(&bot)));
@@ -141,7 +172,7 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
         None | Some(LichessVariantKey::Standard) | Some(LichessVariantKey::FromPosition)
     ) {
         Some("standard")
-    } else if bot.active_games() >= bot.max_games {
+    } else if bot.active_games() >= bot.max_games || bot.opponent_limit_reached(challenger) {
         Some("later")
     } else {
         None
@@ -228,7 +259,8 @@ async fn challenge_online_bots(
         match user {
             Ok(user)
                 if !user.username.eq_ignore_ascii_case(&bot.username)
-                    && !last_challenged.contains_key(&user.username) =>
+                    && !last_challenged.contains_key(&user.username)
+                    && !bot.opponent_limit_reached(&user.username) =>
             {
                 candidates.push(user.username)
             }
@@ -265,4 +297,33 @@ async fn challenge_online_bots(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_bot() -> Bot {
+        Bot {
+            client: LichessClient::builder().token("test").build().unwrap(),
+            username: "us".into(),
+            tensor_send: flume::bounded(1).0,
+            collector: None,
+            max_games: 1,
+            games: Mutex::new(HashSet::new()),
+            opponent_games: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn opponent_limit_counts_games_per_opponent_case_insensitively() {
+        let bot = test_bot();
+        for _ in 0..MAX_GAMES_PER_OPPONENT - 1 {
+            bot.record_game("SomeBot");
+        }
+        assert!(!bot.opponent_limit_reached("somebot"));
+        bot.record_game("somebot");
+        assert!(bot.opponent_limit_reached("SOMEBOT"));
+        assert!(!bot.opponent_limit_reached("OtherBot"));
+    }
 }

@@ -392,6 +392,11 @@ impl Game<'_> {
         let Some(opponent) = &self.opponent else {
             return;
         };
+        self.bot.record_game(opponent);
+        if self.bot.opponent_limit_reached(opponent) {
+            println!("[Lichess] Not offering {opponent} a rematch: played them enough for now.");
+            return;
+        }
         let color = match self.us {
             Color::White => LichessChallengeColor::Black,
             Color::Black => LichessChallengeColor::White,
