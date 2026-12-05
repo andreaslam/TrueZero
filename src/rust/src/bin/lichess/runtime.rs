@@ -13,8 +13,9 @@ use litchee::{
         board::LichessIncomingEvent,
         challenges::{LichessChallenge, LichessChallengeColor, LichessChallengeStatus},
     },
+    error::ApiErrorKind,
     model::{LichessColor, LichessTitle, LichessVariantKey},
-    LichessClient,
+    LichessClient, LichessError,
 };
 use rand::seq::SliceRandom;
 use tokio::time::sleep;
@@ -24,12 +25,21 @@ use super::{game, BoxError, Config};
 
 const EVENT_STREAM_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// How often to look for online bots to challenge while no game is being played.
-const MATCHMAKING_INTERVAL: Duration = Duration::from_secs(60);
+/// How often to look for an online bot to challenge while no game is being played.
+const MATCHMAKING_INTERVAL: Duration = Duration::from_secs(2 * 60);
+/// Outgoing challenges sent per matchmaking round.
+const CHALLENGES_PER_ROUND: usize = 1;
 /// Do not challenge the same bot again within this time.
 const CHALLENGE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
-const CHALLENGE_SEND_DELAY: Duration = Duration::from_secs(2);
 const CHALLENGE_RATED: bool = true;
+
+/// After a `429`, no challenges are sent for this long (Lichess asks for at least a minute);
+/// each further `429` in a row doubles the pause, up to `RATE_LIMIT_MAX_PAUSE`.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// Pause after Lichess reports the daily bot-vs-bot game cap ("... games against other bots
+/// today ..."); the cap is per rolling day, so retry hourly.
+const BOT_DAILY_CAP_PAUSE: Duration = Duration::from_secs(60 * 60);
 
 /// At most this many finished games against the same opponent within `OPPONENT_WINDOW`.
 /// Over the limit, rematches are not offered, their challenges are declined and they are not
@@ -55,6 +65,15 @@ pub struct Bot {
     games: Mutex<HashSet<String>>,
     /// End times of recent finished games, keyed by lowercase opponent name.
     opponent_games: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Outgoing challenges are held back until this time after a rate limit.
+    challenge_pause: Mutex<ChallengePause>,
+}
+
+#[derive(Default)]
+struct ChallengePause {
+    until: Option<Instant>,
+    /// Consecutive rate-limited challenges, for the exponential back-off.
+    strikes: u32,
 }
 
 impl Bot {
@@ -70,6 +89,35 @@ impl Bot {
             .entry(opponent.to_lowercase())
             .or_default()
             .push(Instant::now());
+    }
+
+    /// Time left before challenges may be sent again, if they are paused.
+    pub fn challenge_pause_left(&self) -> Option<Duration> {
+        let pause = self.challenge_pause.lock().unwrap();
+        pause
+            .until
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+    }
+
+    /// Updates the challenge back-off from the result of sending a challenge.
+    pub fn note_challenge_result<T>(&self, result: &Result<T, LichessError>) {
+        let mut pause = self.challenge_pause.lock().unwrap();
+        let wait = match result {
+            Ok(_) => {
+                pause.strikes = 0;
+                return;
+            }
+            Err(error) => match challenge_backoff(error, pause.strikes) {
+                Some(wait) => wait,
+                None => return,
+            },
+        };
+        pause.strikes += 1;
+        pause.until = Some(Instant::now() + wait);
+        eprintln!(
+            "[Lichess] Rate limited by Lichess; pausing outgoing challenges for {} s.",
+            wait.as_secs()
+        );
     }
 
     /// Whether `opponent` already played `MAX_GAMES_PER_OPPONENT` games within `OPPONENT_WINDOW`.
@@ -114,6 +162,7 @@ pub async fn run(
         max_games: config.max_concurrent_games,
         games: Mutex::new(HashSet::new()),
         opponent_games: Mutex::new(HashMap::new()),
+        challenge_pause: Mutex::new(ChallengePause::default()),
     });
 
     let matchmaking = tokio::spawn(matchmaking_loop(Arc::clone(&bot)));
@@ -256,12 +305,40 @@ async fn start_game(bot: &Arc<Bot>, id: String, color: LichessColor) {
 }
 
 /// Challenges online bots while no game is being played.
+/// How long to hold back challenges after `error`, or `None` if it is not a rate limit.
+/// `strikes` is the number of rate-limited challenges in a row before this one.
+fn challenge_backoff(error: &LichessError, strikes: u32) -> Option<Duration> {
+    let LichessError::Api(error) = error else {
+        return None;
+    };
+    // the daily bot-vs-bot cap comes with its own message (and may not be a 429)
+    if error
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains("against other bots today"))
+    {
+        return Some(BOT_DAILY_CAP_PAUSE);
+    }
+    let ApiErrorKind::RateLimited { retry_after_secs } = error.kind else {
+        return None;
+    };
+    Some(rate_limit_pause(strikes, retry_after_secs))
+}
+
+/// `RATE_LIMIT_PAUSE` doubled per earlier strike, capped, but never shorter than `Retry-After`.
+fn rate_limit_pause(strikes: u32, retry_after_secs: Option<u64>) -> Duration {
+    let backoff = RATE_LIMIT_PAUSE
+        .saturating_mul(1 << strikes.min(16))
+        .min(RATE_LIMIT_MAX_PAUSE);
+    backoff.max(Duration::from_secs(retry_after_secs.unwrap_or(0)))
+}
+
 async fn matchmaking_loop(bot: Arc<Bot>) {
     let mut last_challenged: HashMap<String, Instant> = HashMap::new();
     let mut interval = tokio::time::interval(MATCHMAKING_INTERVAL);
     loop {
         interval.tick().await;
-        if bot.active_games() > 0 {
+        if bot.active_games() > 0 || bot.challenge_pause_left().is_some() {
             continue;
         }
         last_challenged.retain(|_, at| at.elapsed() < CHALLENGE_COOLDOWN);
@@ -291,11 +368,11 @@ async fn challenge_online_bots(
         }
     }
     candidates.shuffle(&mut rand::thread_rng());
-    candidates.truncate(bot_slots(bot.max_games));
+    candidates.truncate(CHALLENGES_PER_ROUND.min(bot_slots(bot.max_games)));
 
-    for (index, username) in candidates.into_iter().enumerate() {
-        if index > 0 {
-            sleep(CHALLENGE_SEND_DELAY).await;
+    for username in candidates {
+        if bot.challenge_pause_left().is_some() {
+            break;
         }
         let (initial, increment) = *TIME_CONTROLS
             .choose(&mut rand::thread_rng())
@@ -314,6 +391,7 @@ async fn challenge_online_bots(
             .clock(initial, increment)
             .send()
             .await;
+        bot.note_challenge_result(&result);
         if let Err(error) = result {
             eprintln!("[Lichess] Could not challenge {username}: {error}");
         }
@@ -334,6 +412,7 @@ mod tests {
             max_games: 1,
             games: Mutex::new(HashSet::new()),
             opponent_games: Mutex::new(HashMap::new()),
+            challenge_pause: Mutex::new(ChallengePause::default()),
         }
     }
 
@@ -347,5 +426,13 @@ mod tests {
         bot.record_game("somebot");
         assert!(bot.opponent_limit_reached("SOMEBOT"));
         assert!(!bot.opponent_limit_reached("OtherBot"));
+    }
+
+    #[test]
+    fn rate_limit_pause_doubles_up_to_the_cap_and_honours_retry_after() {
+        assert_eq!(rate_limit_pause(0, None), RATE_LIMIT_PAUSE);
+        assert_eq!(rate_limit_pause(1, None), RATE_LIMIT_PAUSE * 2);
+        assert_eq!(rate_limit_pause(50, None), RATE_LIMIT_MAX_PAUSE);
+        assert_eq!(rate_limit_pause(0, Some(600)), Duration::from_secs(600));
     }
 }
