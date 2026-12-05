@@ -134,9 +134,10 @@ impl Game<'_> {
             Color::White => full.black.as_ref(),
             Color::Black => full.white.as_ref(),
         };
-        // the built-in Lichess AI has no account to challenge
+        // the built-in Lichess AI and anonymous players have no account to challenge (or to
+        // count games against)
         self.opponent = opponent
-            .filter(|player| player.ai_level.is_none())
+            .filter(|player| player.ai_level.is_none() && player.id.is_some())
             .and_then(|player| player.name.clone().or_else(|| player.id.clone()));
         self.rated = full.rated;
         self.clock = full.clock.and_then(|clock| {
