@@ -13,7 +13,7 @@ use litchee::{
         board::LichessIncomingEvent,
         challenges::{LichessChallenge, LichessChallengeColor, LichessChallengeStatus},
     },
-    model::{LichessColor, LichessVariantKey},
+    model::{LichessColor, LichessTitle, LichessVariantKey},
     LichessClient,
 };
 use rand::seq::SliceRandom;
@@ -36,6 +36,9 @@ const CHALLENGE_RATED: bool = true;
 /// challenged.
 const MAX_GAMES_PER_OPPONENT: usize = 3;
 const OPPONENT_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// Game slots kept free for human challengers: bot challenges and matchmaking only use the
+/// other `MAX_CONCURRENT_GAMES - HUMAN_RESERVED_SLOTS` slots.
+const HUMAN_RESERVED_SLOTS: usize = 1;
 
 /// Clock (initial seconds, increment seconds) for each outgoing challenge, picked at random.
 const TIME_CONTROLS: [(u32, u32); 4] = [(1_800, 0), (600, 5), (180, 2), (60, 0)];
@@ -152,19 +155,30 @@ async fn event_loop(bot: Arc<Bot>) -> Result<(), BoxError> {
 }
 
 async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
-    // the event stream also reports our own outgoing challenges
+    // the event stream also reports our own outgoing challenges; anonymous (logged-out)
+    // challengers have no `challenger` and are accepted too
     let incoming = challenge.direction.as_deref() != Some("out")
-        && challenge
+        && !challenge
             .challenger
             .as_ref()
-            .is_some_and(|user| !user.name.eq_ignore_ascii_case(&bot.username));
+            .is_some_and(|user| user.name.eq_ignore_ascii_case(&bot.username));
     if !incoming || !matches!(challenge.status, LichessChallengeStatus::Created) {
         return;
     }
-    let challenger = challenge
+    // `None` for anonymous players: they cannot be told apart, so the per-opponent limit
+    // does not apply to them
+    let challenger_name = challenge.challenger.as_ref().map(|user| user.name.as_str());
+    let challenger = challenger_name.unwrap_or("<anonymous>");
+
+    let from_bot = challenge
         .challenger
         .as_ref()
-        .map_or("<unknown>", |user| user.name.as_str());
+        .is_some_and(|user| user.title == Some(LichessTitle::Bot));
+    let slots = if from_bot {
+        bot_slots(bot.max_games)
+    } else {
+        bot.max_games
+    };
 
     let variant = challenge.variant.as_ref().and_then(|variant| variant.key);
     let decline_reason = if !matches!(
@@ -172,7 +186,9 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
         None | Some(LichessVariantKey::Standard) | Some(LichessVariantKey::FromPosition)
     ) {
         Some("standard")
-    } else if bot.active_games() >= bot.max_games || bot.opponent_limit_reached(challenger) {
+    } else if bot.active_games() >= slots
+        || challenger_name.is_some_and(|name| bot.opponent_limit_reached(name))
+    {
         Some("later")
     } else {
         None
@@ -189,8 +205,9 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
         }
         None => {
             println!(
-                "[Lichess] Accepting challenge {} from {challenger}.",
-                challenge.id
+                "[Lichess] Accepting challenge {} from {challenger} ({}).",
+                challenge.id,
+                if from_bot { "bot" } else { "human" }
             );
             challenges.accept(&challenge.id, None).await
         }
@@ -201,6 +218,11 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
             challenge.id
         );
     }
+}
+
+/// Game slots open to bots; the rest are kept for humans.
+fn bot_slots(max_games: usize) -> usize {
+    max_games.saturating_sub(HUMAN_RESERVED_SLOTS)
 }
 
 async fn start_game(bot: &Arc<Bot>, id: String, color: LichessColor) {
@@ -269,7 +291,7 @@ async fn challenge_online_bots(
         }
     }
     candidates.shuffle(&mut rand::thread_rng());
-    candidates.truncate(bot.max_games);
+    candidates.truncate(bot_slots(bot.max_games));
 
     for (index, username) in candidates.into_iter().enumerate() {
         if index > 0 {
