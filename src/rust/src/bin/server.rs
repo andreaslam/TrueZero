@@ -467,7 +467,15 @@ fn handle_client(
                             if matches!(client_entity, Some(Entity::GateTesterRunner)) {
                                 latest_net.lock().unwrap().clone()
                             } else {
-                                net_data.clone()
+                                // Generators (self-play, Lichess) get the latest gate-accepted
+                                // net, not whatever the trainer sent last (which may be a
+                                // pending or rejected candidate). `net_data` is only a fallback
+                                // before any net has been accepted.
+                                latest_net
+                                    .lock()
+                                    .unwrap()
+                                    .clone()
+                                    .or_else(|| net_data.clone())
                             };
 
                         if let Some(path) = requested_net {
