@@ -398,6 +398,10 @@ impl Game<'_> {
             println!("[Lichess] Not offering {opponent} a rematch: played them enough for now.");
             return;
         }
+        if self.bot.challenge_pause_left().is_some() {
+            println!("[Lichess] Not offering {opponent} a rematch: challenges are rate limited.");
+            return;
+        }
         let color = match self.us {
             Color::White => LichessChallengeColor::Black,
             Color::Black => LichessChallengeColor::White,
@@ -410,7 +414,9 @@ impl Game<'_> {
         if let Some((initial, increment)) = self.clock {
             request = request.clock(initial, increment);
         }
-        match request.send().await {
+        let result = request.send().await;
+        self.bot.note_challenge_result(&result);
+        match result {
             Ok(_) => println!("[Lichess] Offered {opponent} a rematch."),
             Err(error) => eprintln!("[Lichess] Could not offer {opponent} a rematch: {error}"),
         }
