@@ -115,16 +115,19 @@ BATCH_SIZE = 2048
 # Do not train until the replay buffer has at least this many positions.
 MIN_BUFFER_TO_TRAIN = 250_000
 
-# Normal training target:
-# approximately one pass over newly generated positions.
-EPOCHS_PER_GEN = 1.0
+# Normal training target, in passes over the newly generated positions.
+# 0.15 with RECENT_BATCH_FRACTION = 0.5 samples each position ~0.3 times,
+# like KZero's samples_per_position = 0.3 (1.0 gave ~2 and overfitted the
+# value head).
+EPOCHS_PER_GEN = 0.15
 
 # Fraction of normal training batches sampled from the newest generation.
 RECENT_BATCH_FRACTION = 0.5
 
-# Small files still need to produce a candidate.
-# This is intentionally modest because each file is only ~2k-5k positions.
-MIN_TRAINING_STEPS = 16
+# Small files still need to produce a candidate. Keep this below
+# EPOCHS_PER_GEN's step count for a normal ~25k-position file (~3.7 steps),
+# or it overrides EPOCHS_PER_GEN.
+MIN_TRAINING_STEPS = 4
 
 # IMPORTANT:
 # Startup training is NOT treated as one epoch over the entire replay
