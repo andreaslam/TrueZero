@@ -116,9 +116,11 @@ class ScheduleTests(unittest.TestCase):
         self.assertAlmostEqual(c(8), 0.0)
 
     def test_total_steps_cover_epochs_of_the_training_split(self):
-        with mock.patch.object(trainonly, "EPOCHS", 2.0), mock.patch.object(
-            trainonly, "BATCH_SIZE", 100
-        ), mock.patch.object(trainonly, "TEST_FRACTION", 0.1):
+        with (
+            mock.patch.object(trainonly, "EPOCHS", 2.0),
+            mock.patch.object(trainonly, "BATCH_SIZE", 100),
+            mock.patch.object(trainonly, "TEST_FRACTION", 0.1),
+        ):
             # 1000 positions -> 900 train -> 2 epochs = 1800 samples = 18 steps
             self.assertEqual(trainonly.total_steps_for(1000), 18)
             # rounds up, and a run is never empty
@@ -303,6 +305,107 @@ class DataFileListTests(unittest.TestCase):
 
     def test_empty_folder(self):
         self.assertEqual(trainonly.list_data_files(self.dir), [])
+
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "kzero", "kzero_chess")
+
+
+class MainTests(unittest.TestCase):
+    """main() end to end on the kZero fixture file, with a tiny net."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        games = os.path.join(self.root, "python_client_games")
+        os.makedirs(games)
+        for ext in (".bin", ".json", ".off"):
+            shutil.copy(FIXTURE + ext, os.path.join(games, "temp_games_1" + ext))
+        path = lambda rel: os.path.join(self.root, rel)
+
+        def make_dir(rel):
+            os.makedirs(path(rel), exist_ok=True)
+            return path(rel)
+
+        self.checkpoint = path("experiment_nets/trainonly_state.pt")
+        self.patches = [
+            mock.patch.object(trainonly, "data_path", path),
+            mock.patch.object(trainonly, "data_dir", make_dir),
+            mock.patch.object(trainonly, "CHECKPOINT_PATH", self.checkpoint),
+            mock.patch.object(
+                trainonly, "LOG_EXPERIMENT_PATH", path("log_experiment.npz")
+            ),
+            mock.patch.object(trainonly, "BATCH_SIZE", 8),
+            mock.patch.object(trainonly, "STEPS_PER_ROUND", 3),
+            mock.patch.object(trainonly, "LR_WARMUP_STEPS", 2),
+            mock.patch.object(
+                trainonly.network,
+                "TrueNet",
+                lambda: network.TrueNetXS(num_resBlocks=1, num_hidden=8),
+            ),
+            mock.patch.object(torch.cuda, "is_available", lambda: False),
+        ]
+        for p in self.patches:
+            p.start()
+        # 7 games -> a few hundred positions; fix the run at 7 steps (3 + 3 + 1)
+        trainonly_total = mock.patch.object(trainonly, "total_steps_for", lambda n: 7)
+        trainonly_total.start()
+        self.patches.append(trainonly_total)
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.root)
+
+    def saved_step(self):
+        return torch.load(self.checkpoint, weights_only=True)["step"]
+
+    def test_runs_to_the_end_and_resumes_after_a_crash(self):
+        real_save = trainonly.save_checkpoint
+        calls = []
+
+        def crash_after_first_checkpoint(*args, **kwargs):
+            calls.append(args[3])
+            ok = real_save(*args, **kwargs)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return ok
+
+        with mock.patch.object(
+            trainonly, "save_checkpoint", crash_after_first_checkpoint
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                trainonly.main()
+            self.assertEqual(self.saved_step(), 3)
+
+            trainonly.main()  # resumes at step 3
+
+        self.assertEqual(calls, [3, 6, 7])
+        self.assertEqual(self.saved_step(), 7)
+        nets = sorted(os.listdir(os.path.join(self.root, "experiment_nets")))
+        self.assertEqual(
+            nets,
+            [
+                "trainonly_state.pt",
+                "tz_test_0.pt",
+                "tz_test_1.pt",
+                "tz_test_2.pt",
+                "tz_test_3.pt",
+            ],
+        )
+        log = trainonly.Logger.load(os.path.join(self.root, "log_experiment.npz"))
+        self.assertEqual(int(log.curr_batch) + 1, 7)
+        lrs = log.data[("schedule", "lr")].values[:7]
+        self.assertAlmostEqual(float(lrs[0]), 0.0)
+        self.assertAlmostEqual(float(lrs[2]), trainonly.LR_PEAK)
+        self.assertLess(float(lrs[6]), float(lrs[2]))
+
+        # a finished run does nothing more when started again
+        trainonly.main()
+        self.assertEqual(self.saved_step(), 7)
+
+    def test_no_data_is_a_clean_exit(self):
+        shutil.rmtree(os.path.join(self.root, "python_client_games"))
+        trainonly.main()
+        self.assertFalse(os.path.exists(self.checkpoint))
 
 
 if __name__ == "__main__":
