@@ -92,7 +92,7 @@ from the fixture and compares it with python-chess replays of the same games.
 
 | Id | Invariant | Test |
 |----|-----------|------|
-| E1 | The executor sends a batch to the network as soon as at least one request is queued: it takes everything already queued (up to the batch cap, in arrival order) and never waits on a timer for more. A timed wait costs a whole OS timer tick on Windows (~15.6 ms), which capped UCI and Lichess at ~64 evals/s per request in flight (`executor::collect_batch`). | `executor::tests::*` |
+| E1 | The executor sends a batch to the network as soon as at least one request is queued: it takes everything already queued (up to the batch cap, in arrival order) and never waits on a timer for more. Backup flush: collection also stops `MAX_COLLECT_TIME` (2 ms, checked against the clock, never slept on) after the first request. A timed wait costs a whole OS timer tick on Windows (~15.6 ms), which capped UCI and Lichess at ~64 evals/s per request in flight (`executor::collect_batch`). | `executor::tests::*` |
 
 `enginetest` attributes results by the engine that made the last move, which is correct
 without `winner()`; it is not unit-tested.
