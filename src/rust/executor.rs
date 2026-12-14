@@ -7,17 +7,11 @@ use crate::{
 
 use crossbeam::thread;
 
-use flume::{Receiver, RecvError, RecvTimeoutError, Selector, Sender};
+use flume::{Receiver, RecvError, Selector, Sender};
 
-use std::{
-    cmp::min,
-    collections::VecDeque,
-    process,
-    time::{Duration, Instant},
-};
+use std::{cmp::min, collections::VecDeque, process, time::Instant};
 use tch::Tensor;
 
-const PARTIAL_BATCH_TIMEOUT: Duration = Duration::from_micros(1);
 pub const TEMP_NETWORK_PREFIX: &str = "tz_temp_net_";
 
 pub struct Packet {
@@ -75,8 +69,16 @@ fn handle_new_graph(
 ///
 /// Returns `None` once every sender is dropped and nothing is left in the queue.
 pub fn collect_batch<T>(receiver: &Receiver<T>, max_batch_size: usize) -> Option<Vec<T>> {
-    let _ = (receiver, max_batch_size);
-    Some(Vec::new()) // stub
+    let first = receiver.recv().ok()?;
+    let mut batch = Vec::with_capacity(max_batch_size.clamp(1, 1024));
+    batch.push(first);
+    while batch.len() < max_batch_size {
+        match receiver.try_recv() {
+            Ok(request) => batch.push(request),
+            Err(_) => break, // empty (or disconnected): send what we have now
+        }
+    }
+    Some(batch)
 }
 
 fn handle_requests(
@@ -84,49 +86,22 @@ fn handle_requests(
     tensor_receiver: Receiver<Packet>,
     max_batch_size: usize,
 ) {
-    let mut input_vec: VecDeque<Tensor> = VecDeque::new();
-    let mut output_senders: VecDeque<Sender<ReturnMessage>> = VecDeque::new();
-    let mut id_vec: VecDeque<String> = VecDeque::new();
-    // maximum time a partial batch may wait before being flushed to the GPU. Self-play
-    // datagen fills its large batch well within this window, so this only triggers for
-    // finite/low-concurrency workloads (e.g. the GateTester match tail), preventing the
-    // partial-batch deadlock where the executor waits forever for a batch that never fills.
-    let flush_batch = |input_vec: &mut VecDeque<Tensor>,
-                       output_senders: &mut VecDeque<Sender<ReturnMessage>>,
-                       id_vec: &mut VecDeque<String>| {
-        if input_vec.is_empty() {
-            return true;
-        }
-        let pack = ExecutorPacket {
-            job: std::mem::take(input_vec),
-            resenders: std::mem::take(output_senders),
-            id: std::mem::take(id_vec),
+    // `handler_send` holds one batch, so while the network is busy evaluating, new requests
+    // queue up in `tensor_receiver` and the next batch takes all of them at once.
+    while let Some(batch) = collect_batch(&tensor_receiver, max_batch_size) {
+        let mut pack = ExecutorPacket {
+            job: VecDeque::with_capacity(batch.len()),
+            resenders: VecDeque::with_capacity(batch.len()),
+            id: VecDeque::with_capacity(batch.len()),
         };
-        handler_send.send(pack).is_ok()
-    };
-
-    loop {
-        match tensor_receiver.recv_timeout(PARTIAL_BATCH_TIMEOUT) {
-            Ok(job) => {
-                input_vec.push_back(job.job);
-                output_senders.push_back(job.resender);
-                id_vec.push_back(job.id);
-                debug_print!("Executor: received new request!");
-                if input_vec.len() >= max_batch_size
-                    && !flush_batch(&mut input_vec, &mut output_senders, &mut id_vec)
-                {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if !flush_batch(&mut input_vec, &mut output_senders, &mut id_vec) {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = flush_batch(&mut input_vec, &mut output_senders, &mut id_vec);
-                break;
-            }
+        for job in batch {
+            pack.job.push_back(job.job);
+            pack.resenders.push_back(job.resender);
+            pack.id.push_back(job.id);
+        }
+        debug_print!("Executor: sending a batch of {}", pack.job.len());
+        if handler_send.send(pack).is_err() {
+            break;
         }
     }
 }
