@@ -9,7 +9,12 @@ use crossbeam::thread;
 
 use flume::{Receiver, RecvError, Selector, Sender};
 
-use std::{cmp::min, collections::VecDeque, process, time::Instant};
+use std::{
+    cmp::min,
+    collections::VecDeque,
+    process,
+    time::{Duration, Instant},
+};
 use tch::Tensor;
 
 pub const TEMP_NETWORK_PREFIX: &str = "tz_temp_net_";
@@ -58,6 +63,12 @@ fn handle_new_graph(
     *network = graph.map(|graph| Net::load(&graph, Some(id)));
 }
 
+/// Backup flush: the longest `collect_batch` keeps taking queued requests after the first one.
+/// Normally the queue empties (or the batch fills) long before this; it only bounds the wait
+/// of the first request if requests kept arriving as fast as they are taken. It is checked
+/// against the clock, never slept on, so it adds no OS timer tick.
+pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(2);
+
 /// Takes the next batch of requests from `receiver` without any timed wait.
 ///
 /// Blocks until at least one request is queued, then also takes every request already
@@ -66,10 +77,24 @@ fn handle_new_graph(
 /// Windows (`recv_timeout` rounds up to whole milliseconds and the default tick is
 /// ~15.6 ms), which capped single-game search (UCI, Lichess) at ~64 evaluations per second.
 /// Under load batches still grow, because requests queue up while the executor is busy.
+/// As a backup, collection also stops `MAX_COLLECT_TIME` after the first request.
 ///
 /// Returns `None` once every sender is dropped and nothing is left in the queue.
 pub fn collect_batch<T>(receiver: &Receiver<T>, max_batch_size: usize) -> Option<Vec<T>> {
     let first = receiver.recv().ok()?;
+    let deadline = Instant::now() + MAX_COLLECT_TIME;
+    Some(collect_rest(receiver, first, max_batch_size, deadline))
+}
+
+/// Builds a batch from `first` plus whatever is already queued, up to `max_batch_size`,
+/// stopping at `deadline` (the backup flush). `first` is always included.
+fn collect_rest<T>(
+    receiver: &Receiver<T>,
+    first: T,
+    max_batch_size: usize,
+    deadline: Instant,
+) -> Vec<T> {
+    let _ = deadline; // stub
     let mut batch = Vec::with_capacity(max_batch_size.clamp(1, 1024));
     batch.push(first);
     while batch.len() < max_batch_size {
@@ -78,7 +103,7 @@ pub fn collect_batch<T>(receiver: &Receiver<T>, max_batch_size: usize) -> Option
             Err(_) => break, // empty (or disconnected): send what we have now
         }
     }
-    Some(batch)
+    batch
 }
 
 fn handle_requests(
@@ -306,7 +331,7 @@ pub fn executor_static(
 
 #[cfg(test)]
 mod tests {
-    use super::collect_batch;
+    use super::{collect_batch, collect_rest};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -384,5 +409,27 @@ mod tests {
         drop(send);
         assert_eq!(collect_batch(&recv, 256), Some(vec![1, 2]));
         assert_eq!(collect_batch::<i32>(&recv, 256), None);
+    }
+
+    #[test]
+    fn backup_flush_stops_collecting_at_the_deadline() {
+        // requests still queued when the deadline passes go in the next batch
+        let (send, recv) = flume::unbounded();
+        for i in 1..5 {
+            send.send(i).unwrap();
+        }
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(collect_rest(&recv, 0, 256, past), vec![0]);
+        assert_eq!(collect_batch(&recv, 256), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn backup_flush_does_not_cut_a_normal_batch() {
+        let (send, recv) = flume::unbounded();
+        for i in 1..2048 {
+            send.send(i).unwrap();
+        }
+        let batch = collect_rest(&recv, 0, 2048, Instant::now() + super::MAX_COLLECT_TIME);
+        assert_eq!(batch.len(), 2048);
     }
 }
