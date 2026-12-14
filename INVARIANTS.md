@@ -87,6 +87,13 @@ from the fixture and compares it with python-chess replays of the same games.
 | M2 | In `trainenginetest`, engine 0 (the candidate) plays White iff `engine0_white`, chosen from the side to move (`boardmanager::engine_index`). | `invariant_tests::m2_engine_is_chosen_by_side_to_move` |
 | U1 | UCI `go nodes N` is honoured; with a clock too, the stricter limit applies; with neither, 1600 visits. | `invariant_tests::u1_go_nodes_sets_the_visit_limit` |
 
+
+## Executor batching
+
+| Id | Invariant | Test |
+|----|-----------|------|
+| E1 | The executor sends a batch to the network as soon as at least one request is queued: it takes everything already queued (up to the batch cap, in arrival order) and never waits on a timer for more. A timed wait costs a whole OS timer tick on Windows (~15.6 ms), which capped UCI and Lichess at ~64 evals/s per request in flight (`executor::collect_batch`). | `executor::tests::*` |
+
 `enginetest` attributes results by the engine that made the last move, which is correct
 without `winner()`; it is not unit-tested.
 
