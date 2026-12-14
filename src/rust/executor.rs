@@ -7,7 +7,7 @@ use crate::{
 
 use crossbeam::thread;
 
-use flume::{Receiver, RecvError, RecvTimeoutError, Selector, Sender};
+use flume::{Receiver, RecvError, Selector, Sender};
 
 use std::{
     cmp::min,
@@ -17,7 +17,6 @@ use std::{
 };
 use tch::Tensor;
 
-const PARTIAL_BATCH_TIMEOUT: Duration = Duration::from_micros(1);
 pub const TEMP_NETWORK_PREFIX: &str = "tz_temp_net_";
 
 pub struct Packet {
@@ -64,54 +63,69 @@ fn handle_new_graph(
     *network = graph.map(|graph| Net::load(&graph, Some(id)));
 }
 
+/// Backup flush: the longest `collect_batch` keeps taking queued requests after the first one.
+/// Normally the queue empties (or the batch fills) long before this; it only bounds the wait
+/// of the first request if requests kept arriving as fast as they are taken. It is checked
+/// against the clock, never slept on, so it adds no OS timer tick.
+pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(2);
+
+/// Takes the next batch of requests from `receiver` without any timed wait.
+///
+/// Blocks until at least one request is queued, then also takes every request already
+/// queued, up to `max_batch_size`, and returns at once. It never waits for requests that
+/// have not arrived yet: a timed wait for stragglers costs at least one OS timer tick on
+/// Windows (`recv_timeout` rounds up to whole milliseconds and the default tick is
+/// ~15.6 ms), which capped single-game search (UCI, Lichess) at ~64 evaluations per second.
+/// Under load batches still grow, because requests queue up while the executor is busy.
+/// As a backup, collection also stops `MAX_COLLECT_TIME` after the first request.
+///
+/// Returns `None` once every sender is dropped and nothing is left in the queue.
+pub fn collect_batch<T>(receiver: &Receiver<T>, max_batch_size: usize) -> Option<Vec<T>> {
+    let first = receiver.recv().ok()?;
+    let deadline = Instant::now() + MAX_COLLECT_TIME;
+    Some(collect_rest(receiver, first, max_batch_size, deadline))
+}
+
+/// Builds a batch from `first` plus whatever is already queued, up to `max_batch_size`,
+/// stopping at `deadline` (the backup flush). `first` is always included.
+fn collect_rest<T>(
+    receiver: &Receiver<T>,
+    first: T,
+    max_batch_size: usize,
+    deadline: Instant,
+) -> Vec<T> {
+    let mut batch = Vec::with_capacity(max_batch_size.clamp(1, 1024));
+    batch.push(first);
+    while batch.len() < max_batch_size && Instant::now() < deadline {
+        match receiver.try_recv() {
+            Ok(request) => batch.push(request),
+            Err(_) => break, // empty (or disconnected): send what we have now
+        }
+    }
+    batch
+}
+
 fn handle_requests(
     handler_send: Sender<ExecutorPacket>,
     tensor_receiver: Receiver<Packet>,
     max_batch_size: usize,
 ) {
-    let mut input_vec: VecDeque<Tensor> = VecDeque::new();
-    let mut output_senders: VecDeque<Sender<ReturnMessage>> = VecDeque::new();
-    let mut id_vec: VecDeque<String> = VecDeque::new();
-    // maximum time a partial batch may wait before being flushed to the GPU. Self-play
-    // datagen fills its large batch well within this window, so this only triggers for
-    // finite/low-concurrency workloads (e.g. the GateTester match tail), preventing the
-    // partial-batch deadlock where the executor waits forever for a batch that never fills.
-    let flush_batch = |input_vec: &mut VecDeque<Tensor>,
-                       output_senders: &mut VecDeque<Sender<ReturnMessage>>,
-                       id_vec: &mut VecDeque<String>| {
-        if input_vec.is_empty() {
-            return true;
-        }
-        let pack = ExecutorPacket {
-            job: std::mem::take(input_vec),
-            resenders: std::mem::take(output_senders),
-            id: std::mem::take(id_vec),
+    // `handler_send` holds one batch, so while the network is busy evaluating, new requests
+    // queue up in `tensor_receiver` and the next batch takes all of them at once.
+    while let Some(batch) = collect_batch(&tensor_receiver, max_batch_size) {
+        let mut pack = ExecutorPacket {
+            job: VecDeque::with_capacity(batch.len()),
+            resenders: VecDeque::with_capacity(batch.len()),
+            id: VecDeque::with_capacity(batch.len()),
         };
-        handler_send.send(pack).is_ok()
-    };
-
-    loop {
-        match tensor_receiver.recv_timeout(PARTIAL_BATCH_TIMEOUT) {
-            Ok(job) => {
-                input_vec.push_back(job.job);
-                output_senders.push_back(job.resender);
-                id_vec.push_back(job.id);
-                debug_print!("Executor: received new request!");
-                if input_vec.len() >= max_batch_size
-                    && !flush_batch(&mut input_vec, &mut output_senders, &mut id_vec)
-                {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if !flush_batch(&mut input_vec, &mut output_senders, &mut id_vec) {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = flush_batch(&mut input_vec, &mut output_senders, &mut id_vec);
-                break;
-            }
+        for job in batch {
+            pack.job.push_back(job.job);
+            pack.resenders.push_back(job.resender);
+            pack.id.push_back(job.id);
+        }
+        debug_print!("Executor: sending a batch of {}", pack.job.len());
+        if handler_send.send(pack).is_err() {
+            break;
         }
     }
 }
@@ -312,4 +326,109 @@ pub fn executor_static(
         }
         // return the senders to avoid them being dropped and disconnected
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_batch, collect_rest};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn takes_every_queued_request_in_order() {
+        let (send, recv) = flume::unbounded();
+        for i in 0..5 {
+            send.send(i).unwrap();
+        }
+        assert_eq!(collect_batch(&recv, 8), Some(vec![0, 1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn caps_the_batch_and_leaves_the_rest_queued() {
+        let (send, recv) = flume::unbounded();
+        for i in 0..5 {
+            send.send(i).unwrap();
+        }
+        assert_eq!(collect_batch(&recv, 3), Some(vec![0, 1, 2]));
+        assert_eq!(collect_batch(&recv, 3), Some(vec![3, 4]));
+    }
+
+    #[test]
+    fn a_lone_request_is_returned_without_waiting_for_more() {
+        // one game searching with one leaf (UCI Threads 1): the sender stays alive, nothing
+        // else is coming, and the request must go to the GPU at once, not after a timer tick
+        let (send, recv) = flume::unbounded();
+        send.send(7).unwrap();
+        let start = Instant::now();
+        assert_eq!(collect_batch(&recv, 256), Some(vec![7]));
+        assert!(
+            start.elapsed() < Duration::from_millis(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        drop(send);
+    }
+
+    #[test]
+    fn does_not_wait_for_requests_that_arrive_later() {
+        let (send, recv) = flume::unbounded();
+        send.send(1).unwrap();
+        let late = send.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            late.send(2).unwrap();
+        });
+        assert_eq!(collect_batch(&recv, 256), Some(vec![1]));
+        handle.join().unwrap();
+        assert_eq!(collect_batch(&recv, 256), Some(vec![2]));
+        drop(send);
+    }
+
+    #[test]
+    fn blocks_until_the_first_request_arrives() {
+        let (send, recv) = flume::unbounded();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            send.send(9).unwrap();
+            send // keep the channel open until the batch is taken
+        });
+        let start = Instant::now();
+        assert_eq!(collect_batch(&recv, 256), Some(vec![9]));
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        drop(handle.join().unwrap());
+    }
+
+    #[test]
+    fn drains_what_is_left_then_reports_disconnection() {
+        let (send, recv) = flume::unbounded();
+        send.send(1).unwrap();
+        send.send(2).unwrap();
+        drop(send);
+        assert_eq!(collect_batch(&recv, 256), Some(vec![1, 2]));
+        assert_eq!(collect_batch::<i32>(&recv, 256), None);
+    }
+
+    #[test]
+    fn backup_flush_stops_collecting_at_the_deadline() {
+        // requests still queued when the deadline passes go in the next batch
+        let (send, recv) = flume::unbounded();
+        for i in 1..5 {
+            send.send(i).unwrap();
+        }
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(collect_rest(&recv, 0, 256, past), vec![0]);
+        assert_eq!(collect_batch(&recv, 256), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn backup_flush_does_not_cut_a_normal_batch() {
+        let (send, recv) = flume::unbounded();
+        for i in 1..2048 {
+            send.send(i).unwrap();
+        }
+        let batch = collect_rest(&recv, 0, 2048, Instant::now() + super::MAX_COLLECT_TIME);
+        assert_eq!(batch.len(), 2048);
+    }
 }
