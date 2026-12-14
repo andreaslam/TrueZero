@@ -31,7 +31,7 @@ const CACHE_SIZE: usize = 100_000;
 
 /// Leaves each search gathers per step with virtual loss (`SearchSettings::batch_size`), so a
 /// game keeps several evaluations in flight. 1 would be plain sequential MCTS.
-const LICHESS_VIRTUAL_LEAVES: usize = 1;
+const LICHESS_VIRTUAL_LEAVES: usize = 4;
 
 const MOVES_TO_GO: u64 = 30;
 const MAX_SEARCH_TIME_MS: u128 = 10_000;
@@ -436,7 +436,7 @@ fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
             root_pst: 1.75,
             children_pst: 1.5,
         },
-        batch_size: tzrust::mcts_trainer::VIRTUAL_LEAVES,
+        batch_size: LICHESS_VIRTUAL_LEAVES,
     }
 }
 
