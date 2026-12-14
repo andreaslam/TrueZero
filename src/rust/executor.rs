@@ -94,10 +94,9 @@ fn collect_rest<T>(
     max_batch_size: usize,
     deadline: Instant,
 ) -> Vec<T> {
-    let _ = deadline; // stub
     let mut batch = Vec::with_capacity(max_batch_size.clamp(1, 1024));
     batch.push(first);
-    while batch.len() < max_batch_size {
+    while batch.len() < max_batch_size && Instant::now() < deadline {
         match receiver.try_recv() {
             Ok(request) => batch.push(request),
             Err(_) => break, // empty (or disconnected): send what we have now
