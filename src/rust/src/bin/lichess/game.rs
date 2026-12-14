@@ -29,6 +29,10 @@ use super::{runtime::Bot, BoxError};
 
 const CACHE_SIZE: usize = 100_000;
 
+/// Leaves each search gathers per step with virtual loss (`SearchSettings::batch_size`), so a
+/// game keeps several evaluations in flight. 1 would be plain sequential MCTS.
+const LICHESS_VIRTUAL_LEAVES: usize = 1;
+
 const MOVES_TO_GO: u64 = 30;
 const MAX_SEARCH_TIME_MS: u128 = 10_000;
 const MIN_SEARCH_TIME_MS: u64 = 25;
@@ -261,36 +265,7 @@ impl Game<'_> {
 
     async fn search(&mut self, bs: &BoardStack, state: &LichessGameState) -> Search {
         let (nodes, time) = search_budget(state, self.us, self.bot.active_games());
-        let settings = SearchSettings {
-            fpu: FPUSettings {
-                root_fpu: 0.5,
-                children_fpu: 0.5,
-            },
-            wdl: EvalMode::Wdl,
-            moves_left: Some(MovesLeftSettings {
-                moves_left_weight: 0.03,
-                moves_left_clip: 20.0,
-                moves_left_sharpness: 0.5,
-            }),
-            c_puct: CPUCTSettings {
-                root_c_puct: 3.0,
-                children_c_puct: 2.0,
-            },
-            max_nodes: Some(nodes),
-            alpha: 0.03,
-            eps: 0.25,
-            // root noise and policy temperature only when the game is training data
-            search_type: if self.bot.collector.is_some() {
-                TypeRequest::TrainerSearch(None)
-            } else {
-                TypeRequest::NonTrainerSearch
-            },
-            pst: PSTSettings {
-                root_pst: 1.75,
-                children_pst: 1.5,
-            },
-            batch_size: tzrust::mcts_trainer::VIRTUAL_LEAVES,
-        };
+        let settings = search_settings(nodes, self.bot.collector.is_some());
 
         let (stop_send, stop_recv) = flume::bounded(1);
         let stopper = tokio::spawn(async move {
@@ -430,6 +405,41 @@ fn to_color(color: LichessColor) -> Color {
     }
 }
 
+/// Search settings for one move. `collect_data`: the game is recorded as training data, so the
+/// root gets Dirichlet noise and policy temperature.
+fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
+    SearchSettings {
+        fpu: FPUSettings {
+            root_fpu: 0.5,
+            children_fpu: 0.5,
+        },
+        wdl: EvalMode::Wdl,
+        moves_left: Some(MovesLeftSettings {
+            moves_left_weight: 0.03,
+            moves_left_clip: 20.0,
+            moves_left_sharpness: 0.5,
+        }),
+        c_puct: CPUCTSettings {
+            root_c_puct: 3.0,
+            children_c_puct: 2.0,
+        },
+        max_nodes: Some(nodes),
+        alpha: 0.03,
+        eps: 0.25,
+        // root noise and policy temperature only when the game is training data
+        search_type: if collect_data {
+            TypeRequest::TrainerSearch(None)
+        } else {
+            TypeRequest::NonTrainerSearch
+        },
+        pst: PSTSettings {
+            root_pst: 1.75,
+            children_pst: 1.5,
+        },
+        batch_size: tzrust::mcts_trainer::VIRTUAL_LEAVES,
+    }
+}
+
 /// Correspondence and unlimited games report no (or a huge) clock.
 fn is_unlimited(state: &LichessGameState) -> bool {
     let no_clock = state.wtime <= 0 && state.btime <= 0 && state.winc <= 0 && state.binc <= 0;
@@ -544,6 +554,16 @@ mod tests {
         let bs = replay("startpos", "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8 e2e4").unwrap();
         assert!(!bs.is_terminal());
         assert_eq!(bs.board().side_to_move(), Color::Black);
+    }
+
+    #[test]
+    fn bot_search_uses_virtual_loss() {
+        assert!(LICHESS_VIRTUAL_LEAVES > 1, "virtual loss must be on for the bot");
+        for collect_data in [false, true] {
+            let settings = search_settings(600, collect_data);
+            assert_eq!(settings.batch_size, LICHESS_VIRTUAL_LEAVES);
+            assert_eq!(settings.max_nodes, Some(600));
+        }
     }
 
     #[test]
