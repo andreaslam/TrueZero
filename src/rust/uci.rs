@@ -25,7 +25,7 @@ const DEFAULT_CACHE_SIZE: usize = 64; // default cache size in megabytes
 
 // The `Threads` option: leaves gathered per search step using virtual loss, evaluated together
 // as one network batch. 1 is plain sequential MCTS.
-const DEFAULT_THREADS: usize = 1;
+const DEFAULT_THREADS: usize = 8;
 const MAX_THREADS: usize = 256;
 
 fn parse_threads(value: &str, current: usize) -> usize {

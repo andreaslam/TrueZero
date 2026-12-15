@@ -181,7 +181,7 @@ pub struct Tree {
 /// the `Threads` option. Leaves each search gathers per `Tree::step` before waiting for their evaluations
 /// (virtual-loss leaf batching). 1 is plain sequential MCTS, the default; set it to e.g. 8
 /// to opt in. Must be at least 1.
-pub const VIRTUAL_LEAVES: usize = 1;
+pub const VIRTUAL_LEAVES: usize = 8;
 
 /// name of the current generator thread, used to check each evaluation comes back to its sender
 fn generator_thread_name() -> String {
