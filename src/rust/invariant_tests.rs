@@ -5,7 +5,7 @@
 //! input tensor the search sends it, so each expected value can be recomputed independently
 //! from the position. The policy is uniform unless a test needs to tell moves apart.
 //!
-//! `INVARIANTS.md` at the repository root lists each invariant with the test that checks it.
+//! `.ai/INVARIANTS.md` (local, untracked) lists each invariant with the test that checks it.
 //! The ids in the comments below (S1, P1, ...) refer to that file.
 
 use crate::{

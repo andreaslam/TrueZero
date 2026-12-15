@@ -57,3 +57,6 @@ INVARIANTS.md
 
 # --- Self-contained binaries (src/rust/bundle.sh) ---
 /dist/
+
+# --- Local AI notes (not tracked) ---
+.ai/

@@ -148,7 +148,7 @@ class TrainerTargetTests(unittest.TestCase):
 
     The fixture is byte-for-byte what TrueZero's Rust writer produces for these games
     (`fileformat::tests::writes_the_same_records_as_kzero`), so this checks Rust output as
-    the trainer sees it. Invariants T1-T5 in INVARIANTS.md.
+    the trainer sees it. Invariants T1-T5 in .ai/INVARIANTS.md (local).
     """
 
     def test_batch_targets_match_the_games(self):
