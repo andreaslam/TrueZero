@@ -11,7 +11,9 @@ use futures_util::StreamExt;
 use litchee::{
     api::gameplay::{
         board::LichessIncomingEvent,
-        challenges::{LichessChallenge, LichessChallengeColor, LichessChallengeStatus},
+        challenges::{
+            LichessChallenge, LichessChallengeColor, LichessChallengeStatus, LichessTimeControl,
+        },
     },
     error::ApiErrorKind,
     model::{LichessColor, LichessTitle, LichessVariantKey},
@@ -235,6 +237,8 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
         None | Some(LichessVariantKey::Standard) | Some(LichessVariantKey::FromPosition)
     ) {
         Some("standard")
+    } else if !has_real_time_clock(challenge) {
+        Some("timeControl")
     } else if bot.active_games() >= slots
         || challenger_name.is_some_and(|name| bot.opponent_limit_reached(name))
     {
@@ -267,6 +271,16 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
             challenge.id
         );
     }
+}
+
+/// Whether `challenge` is played with a real-time clock. Unlimited and correspondence games
+/// can stay open for days after the opponent leaves; each holds a game slot all that time, and
+/// matchmaking only runs while no game is active.
+fn has_real_time_clock(challenge: &LichessChallenge) -> bool {
+    matches!(
+        challenge.time_control,
+        Some(LichessTimeControl::Clock { .. })
+    )
 }
 
 /// Game slots open to bots; the rest are kept for humans.
@@ -426,6 +440,26 @@ mod tests {
         bot.record_game("somebot");
         assert!(bot.opponent_limit_reached("SOMEBOT"));
         assert!(!bot.opponent_limit_reached("OtherBot"));
+    }
+
+    fn challenge_with_time_control(time_control: &str) -> LichessChallenge {
+        serde_json::from_str(&format!(
+            r#"{{"id":"c","url":"u","status":"created","timeControl":{time_control}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_challenges_with_a_real_time_clock_have_one() {
+        assert!(has_real_time_clock(&challenge_with_time_control(
+            r#"{"type":"clock","limit":60,"increment":0,"show":"1+0"}"#
+        )));
+        assert!(!has_real_time_clock(&challenge_with_time_control(
+            r#"{"type":"unlimited"}"#
+        )));
+        assert!(!has_real_time_clock(&challenge_with_time_control(
+            r#"{"type":"correspondence","daysPerTurn":2}"#
+        )));
     }
 
     #[test]
