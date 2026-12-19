@@ -203,7 +203,7 @@
 //             children_c_puct: 2.0,
 //         },
 //         max_nodes: Some(1600),
-//         alpha: 0.03,
+//         alpha: 0.3,
 //         eps: 0.25,
 //         search_type: TrainerSearch(None),
 //         pst: PSTSettings {

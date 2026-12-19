@@ -424,7 +424,7 @@ fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
             children_c_puct: 2.0,
         },
         max_nodes: Some(nodes),
-        alpha: 0.03,
+        alpha: 0.3,
         eps: 0.25,
         // root noise and policy temperature only when the game is training data
         search_type: if collect_data {

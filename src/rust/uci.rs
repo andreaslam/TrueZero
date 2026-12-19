@@ -545,7 +545,7 @@ fn handle_go(
             children_c_puct: 2.0,
         },
         max_nodes: search_nodes,
-        alpha: 0.03,
+        alpha: 0.3,
         eps: 0.25,
         search_type: UCISearch,
         pst: PSTSettings {
