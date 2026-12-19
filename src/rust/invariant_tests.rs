@@ -157,7 +157,7 @@ fn settings(search_type: TypeRequest, nodes: u128) -> SearchSettings {
             children_c_puct: 2.0,
         },
         max_nodes: Some(nodes),
-        alpha: 0.03,
+        alpha: 0.3,
         eps: 0.25,
         search_type,
         pst: PSTSettings {

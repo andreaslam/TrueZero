@@ -161,7 +161,7 @@ fn main() {
             // We manually perform exactly one tree.step() per `s`.
             max_nodes: None,
 
-            alpha: 0.03,
+            alpha: 0.3,
             eps: 0.25,
 
             search_type: NonTrainerSearch,

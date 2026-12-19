@@ -221,7 +221,7 @@ mod tests {
                 children_pst: 1.5,
             },
             eps: 0.25,
-            alpha: 0.03,
+            alpha: 0.3,
             search_type: TypeRequest::UCISearch,
             wdl: EvalMode::Wdl,
             moves_left: None,
