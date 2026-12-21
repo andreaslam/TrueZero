@@ -312,17 +312,23 @@ class RoundAccumulator:
     """New positions and files received since the last training round."""
 
     def __init__(self, min_positions):
-        raise NotImplementedError
+        self.min_positions = min_positions
+        self.positions = 0
+        self.files = 0
 
     def add(self, positions):
-        raise NotImplementedError
+        self.positions += positions
+        self.files += 1
 
     def due(self):
-        raise NotImplementedError
+        return self.files > 0 and self.positions >= self.min_positions
 
     def take(self):
         """(positions, files) since the last round; starts a new round."""
-        raise NotImplementedError
+        taken = (self.positions, self.files)
+        self.positions = 0
+        self.files = 0
+        return taken
 
 
 def apply_hyperparameters(op, batch_size=BATCH_SIZE):
@@ -663,6 +669,7 @@ def main():
 
     # Normal training is triggered by NEW data.
     training_due = False
+    new_data = RoundAccumulator(MIN_POSITIONS_PER_ROUND)
 
     # Receiver thread.
     message_queue = queue.Queue()
@@ -777,14 +784,21 @@ def main():
                     print(f"[Warning] skipping incoming replay file: {e!r}")
                     continue
 
-                if loopbuf.position_count >= MIN_BUFFER_TO_TRAIN:
+                new_data.add(len(data.positions))
+
+                if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
+                    print(
+                        "[Training] New data received, but replay "
+                        "buffer is still below training minimum."
+                    )
+                elif new_data.due():
                     training_due = True
 
                     print("[Training] New generation received; training marked due.")
                 else:
                     print(
-                        "[Training] New data received, but replay "
-                        "buffer is still below training minimum."
+                        f"[Training] {new_data.positions:,}/"
+                        f"{MIN_POSITIONS_PER_ROUND:,} new positions for the next round."
                     )
 
             # -------------------------------------------------------
@@ -802,14 +816,21 @@ def main():
                     print(f"[Warning] skipping incoming replay file: {e!r}")
                     continue
 
-                if loopbuf.position_count >= MIN_BUFFER_TO_TRAIN:
+                new_data.add(len(data.positions))
+
+                if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
+                    print(
+                        "[Training] New data received, but replay "
+                        "buffer is still below training minimum."
+                    )
+                elif new_data.due():
                     training_due = True
 
                     print("[Training] New generation received; training marked due.")
                 else:
                     print(
-                        "[Training] New data received, but replay "
-                        "buffer is still below training minimum."
+                        f"[Training] {new_data.positions:,}/"
+                        f"{MIN_POSITIONS_PER_ROUND:,} new positions for the next round."
                     )
 
             # -------------------------------------------------------
@@ -838,6 +859,9 @@ def main():
                 "[Training] Starting startup bootstrap training "
                 f"for generation {candidate_gen}."
             )
+
+            # The bootstrap trains on the whole buffer, files so far included.
+            new_data.take()
 
             candidate_path = train_round_or_skip(
                 model=model,
@@ -878,6 +902,8 @@ def main():
 
             print(f"[Training] Starting training for generation {candidate_gen}.")
 
+            new_positions, new_files = new_data.take()
+
             candidate_path = train_round_or_skip(
                 model=model,
                 starting_gen=candidate_gen,
@@ -886,10 +912,11 @@ def main():
                 train_settings=train_settings,
                 op=op,
                 log=log,
-                data=data if "data" in locals() else None,
                 startup=False,
                 ema=ema,
                 batch_cap=batch_cap,
+                new_positions=new_positions,
+                new_files=new_files,
             )
 
             training_due = False
@@ -1094,14 +1121,11 @@ def full_train_and_send(
         )
 
     else:
-        if data is None:
-            print(
-                "[Training] WARNING: normal training requested "
-                "without a data object; using minimum training steps."
-            )
+        if new_positions is None:
+            new_positions = len(data.positions) if data is not None else 0
 
         batch_size, num_steps_training = plan_round(
-            round_target_samples(len(data.positions) if data is not None else 0),
+            round_target_samples(new_positions),
             batch_cap,
         )
         (
@@ -1109,14 +1133,19 @@ def full_train_and_send(
             recent_train_sampler,
             test_sampler,
             last_gen_test_sampler,
-        ) = initialise_samplers(loopbuf, train_batch_size=batch_size)
+        ) = initialise_samplers(
+            loopbuf, train_batch_size=batch_size, recent_files=new_files
+        )
 
         model.train()
 
         print("[Training] training model!")
         print(
             "[Training] new positions:",
-            len(data.positions) if data is not None else 0,
+            new_positions,
+            "in",
+            new_files,
+            "file(s)",
         )
         print(
             "[Training] num_steps_training:",
@@ -1401,14 +1430,33 @@ def initialise_samplers(loopbuf, train_batch_size=BATCH_SIZE, recent_files=1):
         test=False,
     )
 
-    recent_train_sampler = loopbuf.sampler(
-        batch_size=train_batch_size,
-        unroll_steps=None,
-        include_final=False,
-        random_symmetries=False,
-        only_last_gen=True,
-        test=False,
-    )
+    if recent_files <= 1:
+        recent_train_sampler = loopbuf.sampler(
+            batch_size=train_batch_size,
+            unroll_steps=None,
+            include_final=False,
+            random_symmetries=False,
+            only_last_gen=True,
+            test=False,
+        )
+    else:
+        # The same sampler LoopBuffer.sampler builds for only_last_gen, over
+        # every file since the last round instead of the newest one.
+        group = DataGroup.from_files(
+            loopbuf.game,
+            loopbuf.files[-recent_files:],
+            0.0,
+            1 - loopbuf.test_fraction,
+        )
+        recent_train_sampler = PositionSampler(
+            group,
+            train_batch_size,
+            unroll_steps=None,
+            include_final=False,
+            include_final_for_each=False,
+            random_symmetries=False,
+            threads=1,
+        )
 
     test_sampler = loopbuf.sampler(
         batch_size=BATCH_SIZE,

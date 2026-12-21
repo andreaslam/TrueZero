@@ -9,10 +9,19 @@ file since the last round. Run from `src/python`:
     PYTHONPATH=. uv run python -m unittest discover -s ../../tests
 """
 
+import os
 import unittest
 from unittest import mock
 
 import client
+from lib.data.file import DataFile
+from lib.games import Game
+from lib.logger import Logger
+from lib.loop import LoopBuffer
+
+KZERO = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fixtures", "kzero", "kzero_chess"
+)
 
 
 class RoundAccumulatorTests(unittest.TestCase):
@@ -86,6 +95,28 @@ class RecentSamplerTests(unittest.TestCase):
         ):
             client.initialise_samplers(buf, recent_files=7)
         self.assertEqual(from_files.call_args.args[1], ["f0", "f1"])
+
+
+class RealDataTests(unittest.TestCase):
+    def test_multi_file_recent_sampler_draws_batches_from_real_files(self):
+        game = Game.find("chess")
+        files = [DataFile.open(game, KZERO) for _ in range(3)]
+        try:
+            buf = LoopBuffer(game, target_positions=10_000, test_fraction=0.2)
+            log = Logger()
+            for f in files:
+                log.start_batch()
+                buf.append(log, f)
+            samplers = client.initialise_samplers(
+                buf, train_batch_size=8, recent_files=2
+            )
+            batch = samplers[1].next_batch()
+            self.assertEqual(len(batch.input_full), 8)
+            for s in samplers:
+                s.close()
+        finally:
+            for f in files:
+                f.close()
 
 
 class RoundBudgetTests(unittest.TestCase):
