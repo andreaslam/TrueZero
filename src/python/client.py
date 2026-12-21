@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import warnings
+from contextlib import contextmanager, nullcontext
 
 import network as network
 import torch
@@ -137,6 +138,33 @@ MIN_TRAINING_STEPS = 4
 # Instead, perform a small bootstrap session over the full replay buffer.
 STARTUP_TRAINING_STEPS = 16
 
+# ---------------------------------------------------------------
+# Training tricks. The defaults reproduce the trainer as it was before these
+# existed: constant LR 1e-3, AdamW weight decay 1e-4, raw weights sent.
+# ---------------------------------------------------------------
+
+# LR = LR_PEAK, ramped linearly from LR_PEAK / LR_WARMUP_STEPS over the first
+# LR_WARMUP_STEPS optimiser steps, then multiplied by LR_DROP_FACTOR at each
+# step count in LR_DROP_STEPS. Steps are counted by AdamW itself, so the count
+# survives restarts with the trainer state, and a fresh optimiser (fresh
+# moments) warms up again. AlphaZero, Lc0 and KataGo all use this shape.
+LR_PEAK = 1e-3
+LR_WARMUP_STEPS = 0
+LR_DROP_STEPS = ()
+LR_DROP_FACTOR = 0.1
+
+# AdamW's decoupled decay shrinks every weight by lr * WEIGHT_DECAY per step:
+# 1e-7 at the defaults, which does not hold the parameter norm in check.
+# Applied before every step, so a new value also takes effect on resume.
+WEIGHT_DECAY = 1e-4
+
+# Per-step decay of an exponential moving average of the training weights
+# (BatchNorm statistics included). When set, the averaged weights are what get
+# evaluated, saved as the candidate and sent for gating and self-play;
+# training itself continues on the raw weights. None disables it.
+# ~4 optimiser steps per generation, so 0.95 averages over ~5 generations.
+EMA_DECAY = None
+
 assert BATCH_SIZE > 0 and (BATCH_SIZE & (BATCH_SIZE - 1)) == 0
 
 data_dir("hidden")
@@ -157,12 +185,91 @@ LAST_SENT_NET_CHECKSUM = None
 def create_optimizer(model):
     return optim.AdamW(
         params=model.parameters(),
-        lr=1e-3,
-        weight_decay=1e-4,
+        lr=LR_PEAK,
+        weight_decay=WEIGHT_DECAY,
     )
 
 
-def save_trainer_state(model, op, accepted_gen, candidate_gen, path=None):
+def lr_at_step(step):
+    """The learning rate for optimiser step `step` (0-based)."""
+    lr = LR_PEAK * LR_DROP_FACTOR ** sum(step >= d for d in LR_DROP_STEPS)
+    if step < LR_WARMUP_STEPS:
+        lr *= (step + 1) / LR_WARMUP_STEPS
+    return lr
+
+
+def optimizer_step_count(op):
+    """Optimiser steps taken so far, as recorded in AdamW's own state."""
+    return max((int(s["step"]) for s in op.state.values() if "step" in s), default=0)
+
+
+def apply_hyperparameters(op):
+    """Set the LR and weight decay of every parameter group for the next step.
+
+    Called before every step, so the constants win over the values that
+    op.load_state_dict restores from a checkpoint.
+    """
+    lr = lr_at_step(optimizer_step_count(op))
+    for group in op.param_groups:
+        group["lr"] = lr
+        group["weight_decay"] = WEIGHT_DECAY
+
+
+class WeightEMA:
+    """Exponential moving average of a model's state_dict.
+
+    Floating-point entries (weights and BatchNorm running statistics) are
+    averaged; integer ones (num_batches_tracked) are copied.
+    """
+
+    def __init__(self, model, decay):
+        assert 0.0 <= decay < 1.0
+        self.decay = decay
+        self.reset(model)
+
+    def reset(self, model):
+        self.state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model):
+        for k, v in model.state_dict().items():
+            avg = self.state[k]
+            if avg.is_floating_point():
+                avg.lerp_(v, 1.0 - self.decay)
+            else:
+                avg.copy_(v)
+
+    def state_dict(self):
+        return self.state
+
+    def load_state_dict(self, state):
+        if set(state) != set(self.state) or any(
+            state[k].shape != self.state[k].shape for k in self.state
+        ):
+            raise ValueError("saved average does not match the network architecture")
+        self.state = {k: v.detach().clone() for k, v in state.items()}
+
+    @contextmanager
+    def applied(self, model):
+        """Swap the averaged weights into `model`, restoring the raw ones after."""
+        raw = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(self.state)
+        try:
+            yield
+        finally:
+            model.load_state_dict(raw)
+
+
+def make_ema(model):
+    """A WeightEMA of `model` if EMA_DECAY is set, else None."""
+    return None if EMA_DECAY is None else WeightEMA(model, EMA_DECAY)
+
+
+def ema_applied(ema, model):
+    return nullcontext() if ema is None else ema.applied(model)
+
+
+def save_trainer_state(model, op, accepted_gen, candidate_gen, path=None, ema=None):
     """Checkpoint the training weights and optimiser after a training round.
 
     The accepted net on disk is not enough to resume training: a rejected
@@ -187,6 +294,7 @@ def save_trainer_state(model, op, accepted_gen, candidate_gen, path=None):
             "candidate_gen": candidate_gen,
             "model": model.state_dict(),
             "optimizer": op.state_dict(),
+            **({"ema": ema.state_dict()} if ema is not None else {}),
         },
         buffer,
     )
@@ -208,7 +316,7 @@ def save_trainer_state(model, op, accepted_gen, candidate_gen, path=None):
     return True
 
 
-def load_trainer_state(model, accepted_gen, device, path=None):
+def load_trainer_state(model, accepted_gen, device, path=None, ema=None):
     """Restore the training weights and optimiser saved by save_trainer_state.
 
     Returns the optimiser to train with. The checkpoint is used only if it
@@ -246,6 +354,13 @@ def load_trainer_state(model, accepted_gen, device, path=None):
         op = create_optimizer(model)
         op.load_state_dict(state["optimizer"])
         model.load_state_dict(saved)
+
+        if ema is not None:
+            try:
+                ema.load_state_dict(state["ema"])
+            except (KeyError, ValueError):
+                print("[Training] No usable weight average saved; starting it here.")
+                ema.reset(model)
 
     except Exception as e:
         print(f"[Warning] ignoring trainer state {path}: {e!r}")
@@ -379,7 +494,8 @@ def main():
 
     # Resume the training weights (which may be ahead of the accepted net) and
     # the optimiser. Self-play still gets `accepted_model_path`.
-    op = load_trainer_state(model, accepted_gen, device)
+    ema = make_ema(model)
+    op = load_trainer_state(model, accepted_gen, device, ema=ema)
 
     log = load_previous_data(
         data_paths,
@@ -602,6 +718,7 @@ def main():
                 log=log,
                 data=None,
                 startup=True,
+                ema=ema,
             )
 
             startup_training_due = False
@@ -639,6 +756,7 @@ def main():
                 log=log,
                 data=data if "data" in locals() else None,
                 startup=False,
+                ema=ema,
             )
 
             training_due = False
@@ -806,6 +924,7 @@ def full_train_and_send(
     log,
     data=None,
     startup=False,
+    ema=None,
 ):
     if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
         return None
@@ -830,6 +949,7 @@ def full_train_and_send(
             log=log,
             train_sampler=train_sampler,
             num_steps_training=num_steps_training,
+            ema=ema,
         )
 
     else:
@@ -870,6 +990,7 @@ def full_train_and_send(
             train_sampler=train_sampler,
             recent_train_sampler=recent_train_sampler,
             num_steps_training=num_steps_training,
+            ema=ema,
         )
 
     save_trainer_state(
@@ -877,8 +998,32 @@ def full_train_and_send(
         op,
         accepted_gen=starting_gen - 1,
         candidate_gen=starting_gen,
+        ema=ema,
     )
 
+    # With EMA_DECAY set, the candidate is the weight average; training
+    # continues on the raw weights once this block restores them.
+    with ema_applied(ema, model):
+        return evaluate_save_and_send(
+            model,
+            starting_gen,
+            server,
+            train_settings,
+            log,
+            test_sampler,
+            last_gen_test_sampler,
+        )
+
+
+def evaluate_save_and_send(
+    model,
+    starting_gen,
+    server,
+    train_settings,
+    log,
+    test_sampler,
+    last_gen_test_sampler,
+):
     test_net(
         model,
         train_settings,
@@ -918,6 +1063,7 @@ def train_startup(
     log,
     train_sampler,
     num_steps_training,
+    ema=None,
 ):
     """
     Startup bootstrap training.
@@ -933,12 +1079,15 @@ def train_startup(
 
         batch = train_sampler.next_batch()
 
+        apply_hyperparameters(op)
         train_settings.train_step(
             batch,
             network=model,
             optimizer=op,
             logger=log,
         )
+        if ema is not None:
+            ema.update(model)
 
     train_sampler.close()
 
@@ -1065,6 +1214,7 @@ def train_net(
     train_sampler,
     recent_train_sampler,
     num_steps_training,
+    ema=None,
 ):
     recent_interval = max(
         1,
@@ -1081,12 +1231,15 @@ def train_net(
 
         batch = sampler.next_batch()
 
+        apply_hyperparameters(op)
         train_settings.train_step(
             batch,
             network=model,
             optimizer=op,
             logger=log,
         )
+        if ema is not None:
+            ema.update(model)
 
     train_sampler.close()
     recent_train_sampler.close()
