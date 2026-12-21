@@ -1,5 +1,6 @@
 import hashlib
 import io
+import math
 import json
 import os
 import queue
@@ -19,6 +20,8 @@ warnings.filterwarnings(
     "ignore", message=r"`torch\.jit\.(load|save)` is deprecated", category=FutureWarning
 )
 from lib.data.file import DataFile
+from lib.data.group import DataGroup
+from lib.data.sampler import PositionSampler
 from lib.games import Game
 from lib.logger import Logger
 from lib.loop import LoopBuffer
@@ -165,6 +168,26 @@ WEIGHT_DECAY = 1e-4
 # ~4 optimiser steps per generation, so 0.95 averages over ~5 generations.
 EMA_DECAY = None
 
+# Automatic training batch size. BATCH_SIZE stays the reference batch: the one
+# LR_PEAK, LR_*_STEPS, MIN_TRAINING_STEPS, STARTUP_TRAINING_STEPS and
+# EMA_DECAY are stated for, and the batch every test metric uses. At start-up
+# the trainer finds the largest power-of-two batch, up to AUTO_BATCH_MAX, whose
+# forward and backward pass peaks under AUTO_BATCH_MEMORY_FRACTION of the GPU's
+# total memory (self-play and gating share the GPU). Each round then uses the
+# largest such batch that its sample budget fills at least
+# MIN_BATCHES_PER_ROUND times, so samples per position do not change; the LR
+# scales by sqrt(batch / BATCH_SIZE) (square-root rule for Adam).
+AUTO_BATCH_SIZE = True
+AUTO_BATCH_MAX = 16384
+AUTO_BATCH_MEMORY_FRACTION = 0.3
+MIN_BATCHES_PER_ROUND = 2
+
+# Train a round only once this many new positions have arrived since the last
+# round, so small self-play files (cheap to lose on a disconnect) can still
+# make large, infrequent rounds. A round's sample budget and its recent-data
+# batches cover every file since the last round. 0 trains on every file.
+MIN_POSITIONS_PER_ROUND = 0
+
 assert BATCH_SIZE > 0 and (BATCH_SIZE & (BATCH_SIZE - 1)) == 0
 
 data_dir("hidden")
@@ -203,16 +226,126 @@ def optimizer_step_count(op):
     return max((int(s["step"]) for s in op.state.values() if "step" in s), default=0)
 
 
-def apply_hyperparameters(op):
-    """Set the LR and weight decay of every parameter group for the next step.
+def samples_trained(op):
+    """Training samples so far; older checkpoints count reference batches."""
+    group = op.param_groups[0]
+    if "samples_trained" in group:
+        return group["samples_trained"]
+    return optimizer_step_count(op) * BATCH_SIZE
 
-    Called before every step, so the constants win over the values that
-    op.load_state_dict restores from a checkpoint.
+
+def largest_fitting_batch(fits):
+    """Largest power of two in [BATCH_SIZE, AUTO_BATCH_MAX] with fits(batch)."""
+    best = BATCH_SIZE
+    batch = BATCH_SIZE * 2
+    while batch <= AUTO_BATCH_MAX and fits(batch):
+        best = batch
+        batch *= 2
+    return best
+
+
+def probe_batch(model, batch_size, device):
+    """Peak bytes of one forward and backward pass; leaves the model as it was.
+
+    The pass runs in train mode on random inputs, so BatchNorm statistics
+    move; they and the weights are restored and the gradients cleared.
     """
-    lr = lr_at_step(optimizer_step_count(op))
+    saved = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    cuda = str(device).startswith("cuda")
+    try:
+        if cuda:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+        model.train()
+        x = torch.rand(batch_size, *Game.find("chess").full_input_shape, device=device)
+        scalars, policy = model(x)
+        (scalars.square().mean() + policy.square().mean()).backward()
+        return torch.cuda.max_memory_allocated(device) if cuda else 0
+    finally:
+        model.load_state_dict(saved)
+        for p in model.parameters():
+            p.grad = None
+        if cuda:
+            torch.cuda.empty_cache()
+
+
+def memory_batch_cap(model, device):
+    """The largest training batch this device's memory allows."""
+    if not AUTO_BATCH_SIZE or not str(device).startswith("cuda"):
+        return BATCH_SIZE
+
+    budget = AUTO_BATCH_MEMORY_FRACTION * torch.cuda.get_device_properties(
+        device
+    ).total_memory
+
+    def fits(batch):
+        try:
+            return probe_batch(model, batch, device) <= budget
+        except torch.cuda.OutOfMemoryError:
+            return False
+
+    cap = largest_fitting_batch(fits)
+    print(f"[Training] GPU memory allows training batches up to {cap}.")
+    return cap
+
+
+def round_target_samples(new_positions):
+    """Training samples for a round on `new_positions` new positions."""
+    target = new_positions * EPOCHS_PER_GEN / max(RECENT_BATCH_FRACTION, 1e-6)
+    return max(target, MIN_TRAINING_STEPS * BATCH_SIZE)
+
+
+def plan_round(target_samples, cap):
+    """(batch size, optimiser steps) for a round of `target_samples` samples.
+
+    The largest power-of-two batch up to `cap` that the budget fills at least
+    MIN_BATCHES_PER_ROUND times (so recent and full-buffer batches still
+    alternate), never below BATCH_SIZE.
+    """
+    batch = BATCH_SIZE
+    while batch * 2 <= cap and target_samples / (batch * 2) >= MIN_BATCHES_PER_ROUND:
+        batch *= 2
+    return batch, int(target_samples / batch)
+
+
+class RoundAccumulator:
+    """New positions and files received since the last training round."""
+
+    def __init__(self, min_positions):
+        self.min_positions = min_positions
+        self.positions = 0
+        self.files = 0
+
+    def add(self, positions):
+        self.positions += positions
+        self.files += 1
+
+    def due(self):
+        return self.files > 0 and self.positions >= self.min_positions
+
+    def take(self):
+        """(positions, files) since the last round; starts a new round."""
+        taken = (self.positions, self.files)
+        self.positions = 0
+        self.files = 0
+        return taken
+
+
+def apply_hyperparameters(op, batch_size=BATCH_SIZE):
+    """Set the LR and weight decay of every parameter group for the next step,
+    a step of `batch_size` samples, and count those samples.
+
+    The schedule is read in reference batches of BATCH_SIZE samples and the LR
+    scaled by sqrt(batch_size / BATCH_SIZE). Called before every step, so the
+    constants win over the values op.load_state_dict restores from a
+    checkpoint; the sample count is saved with the optimiser.
+    """
+    done = samples_trained(op)
+    lr = lr_at_step(done // BATCH_SIZE) * math.sqrt(batch_size / BATCH_SIZE)
     for group in op.param_groups:
         group["lr"] = lr
         group["weight_decay"] = WEIGHT_DECAY
+        group["samples_trained"] = done + batch_size
 
 
 class WeightEMA:
@@ -231,11 +364,14 @@ class WeightEMA:
         self.state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
     @torch.no_grad()
-    def update(self, model):
+    def update(self, model, ref_steps=1.0):
+        """One step's update; a step of `ref_steps` reference batches decays
+        as much as that many reference steps would."""
+        weight = 1.0 - self.decay**ref_steps
         for k, v in model.state_dict().items():
             avg = self.state[k]
             if avg.is_floating_point():
-                avg.lerp_(v, 1.0 - self.decay)
+                avg.lerp_(v, weight)
             else:
                 avg.copy_(v)
 
@@ -496,6 +632,7 @@ def main():
     # the optimiser. Self-play still gets `accepted_model_path`.
     ema = make_ema(model)
     op = load_trainer_state(model, accepted_gen, device, ema=ema)
+    batch_cap = memory_batch_cap(model, device)
 
     log = load_previous_data(
         data_paths,
@@ -532,6 +669,7 @@ def main():
 
     # Normal training is triggered by NEW data.
     training_due = False
+    new_data = RoundAccumulator(MIN_POSITIONS_PER_ROUND)
 
     # Receiver thread.
     message_queue = queue.Queue()
@@ -646,14 +784,21 @@ def main():
                     print(f"[Warning] skipping incoming replay file: {e!r}")
                     continue
 
-                if loopbuf.position_count >= MIN_BUFFER_TO_TRAIN:
+                new_data.add(len(data.positions))
+
+                if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
+                    print(
+                        "[Training] New data received, but replay "
+                        "buffer is still below training minimum."
+                    )
+                elif new_data.due():
                     training_due = True
 
                     print("[Training] New generation received; training marked due.")
                 else:
                     print(
-                        "[Training] New data received, but replay "
-                        "buffer is still below training minimum."
+                        f"[Training] {new_data.positions:,}/"
+                        f"{MIN_POSITIONS_PER_ROUND:,} new positions for the next round."
                     )
 
             # -------------------------------------------------------
@@ -671,14 +816,21 @@ def main():
                     print(f"[Warning] skipping incoming replay file: {e!r}")
                     continue
 
-                if loopbuf.position_count >= MIN_BUFFER_TO_TRAIN:
+                new_data.add(len(data.positions))
+
+                if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
+                    print(
+                        "[Training] New data received, but replay "
+                        "buffer is still below training minimum."
+                    )
+                elif new_data.due():
                     training_due = True
 
                     print("[Training] New generation received; training marked due.")
                 else:
                     print(
-                        "[Training] New data received, but replay "
-                        "buffer is still below training minimum."
+                        f"[Training] {new_data.positions:,}/"
+                        f"{MIN_POSITIONS_PER_ROUND:,} new positions for the next round."
                     )
 
             # -------------------------------------------------------
@@ -708,6 +860,9 @@ def main():
                 f"for generation {candidate_gen}."
             )
 
+            # The bootstrap trains on the whole buffer, files so far included.
+            new_data.take()
+
             candidate_path = train_round_or_skip(
                 model=model,
                 starting_gen=candidate_gen,
@@ -719,6 +874,7 @@ def main():
                 data=None,
                 startup=True,
                 ema=ema,
+                batch_cap=batch_cap,
             )
 
             startup_training_due = False
@@ -746,6 +902,8 @@ def main():
 
             print(f"[Training] Starting training for generation {candidate_gen}.")
 
+            new_positions, new_files = new_data.take()
+
             candidate_path = train_round_or_skip(
                 model=model,
                 starting_gen=candidate_gen,
@@ -754,9 +912,11 @@ def main():
                 train_settings=train_settings,
                 op=op,
                 log=log,
-                data=data if "data" in locals() else None,
                 startup=False,
                 ema=ema,
+                batch_cap=batch_cap,
+                new_positions=new_positions,
+                new_files=new_files,
             )
 
             training_due = False
@@ -925,22 +1085,29 @@ def full_train_and_send(
     data=None,
     startup=False,
     ema=None,
+    batch_cap=BATCH_SIZE,
+    new_positions=None,
+    new_files=1,
 ):
     if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
         return None
 
     if startup:
+        batch_size, num_steps_training = plan_round(
+            STARTUP_TRAINING_STEPS * BATCH_SIZE, batch_cap
+        )
         (
             train_sampler,
             test_sampler,
             last_gen_test_sampler,
-        ) = initialise_startup_samplers(loopbuf)
-
-        num_steps_training = STARTUP_TRAINING_STEPS
+        ) = initialise_startup_samplers(loopbuf, train_batch_size=batch_size)
 
         model.train()
 
-        print(f"[Training] startup bootstrap: {num_steps_training} full-replay steps")
+        print(
+            f"[Training] startup bootstrap: {num_steps_training} full-replay "
+            f"steps of {batch_size}"
+        )
 
         train_startup(
             model=model,
@@ -950,36 +1117,41 @@ def full_train_and_send(
             train_sampler=train_sampler,
             num_steps_training=num_steps_training,
             ema=ema,
+            batch_size=batch_size,
         )
 
     else:
+        if new_positions is None:
+            new_positions = len(data.positions) if data is not None else 0
+
+        batch_size, num_steps_training = plan_round(
+            round_target_samples(new_positions),
+            batch_cap,
+        )
         (
             train_sampler,
             recent_train_sampler,
             test_sampler,
             last_gen_test_sampler,
-        ) = initialise_samplers(loopbuf)
-
-        if data is None:
-            print(
-                "[Training] WARNING: normal training requested "
-                "without a data object; using minimum training steps."
-            )
-
-            num_steps_training = MIN_TRAINING_STEPS
-        else:
-            num_steps_training = get_num_steps_training(data)
+        ) = initialise_samplers(
+            loopbuf, train_batch_size=batch_size, recent_files=new_files
+        )
 
         model.train()
 
         print("[Training] training model!")
         print(
             "[Training] new positions:",
-            len(data.positions) if data is not None else 0,
+            new_positions,
+            "in",
+            new_files,
+            "file(s)",
         )
         print(
             "[Training] num_steps_training:",
             num_steps_training,
+            "batch size:",
+            batch_size,
         )
 
         train_net(
@@ -991,6 +1163,7 @@ def full_train_and_send(
             recent_train_sampler=recent_train_sampler,
             num_steps_training=num_steps_training,
             ema=ema,
+            batch_size=batch_size,
         )
 
     save_trainer_state(
@@ -1064,6 +1237,7 @@ def train_startup(
     train_sampler,
     num_steps_training,
     ema=None,
+    batch_size=BATCH_SIZE,
 ):
     """
     Startup bootstrap training.
@@ -1079,7 +1253,7 @@ def train_startup(
 
         batch = train_sampler.next_batch()
 
-        apply_hyperparameters(op)
+        apply_hyperparameters(op, batch_size)
         train_settings.train_step(
             batch,
             network=model,
@@ -1087,7 +1261,7 @@ def train_startup(
             logger=log,
         )
         if ema is not None:
-            ema.update(model)
+            ema.update(model, ref_steps=batch_size / BATCH_SIZE)
 
     train_sampler.close()
 
@@ -1215,6 +1389,7 @@ def train_net(
     recent_train_sampler,
     num_steps_training,
     ema=None,
+    batch_size=BATCH_SIZE,
 ):
     recent_interval = max(
         1,
@@ -1231,7 +1406,7 @@ def train_net(
 
         batch = sampler.next_batch()
 
-        apply_hyperparameters(op)
+        apply_hyperparameters(op, batch_size)
         train_settings.train_step(
             batch,
             network=model,
@@ -1239,48 +1414,15 @@ def train_net(
             logger=log,
         )
         if ema is not None:
-            ema.update(model)
+            ema.update(model, ref_steps=batch_size / BATCH_SIZE)
 
     train_sampler.close()
     recent_train_sampler.close()
 
 
-def get_num_steps_training(data):
-    """
-    Normal generation training.
-
-    A 2k-5k position file therefore produces approximately:
-
-        2k -> max(16, ~2) = 16 steps
-        5k -> max(16, ~5) = 16 steps
-
-    With 50% recent sampling, the newest generation is therefore seen
-    roughly 8 batches = 16,384 sampled positions at minimum.
-
-    This is substantially less aggressive than the previous startup
-    behaviour, where a 328k-position buffer generated ~321 steps with
-    ~160 recent batches.
-    """
-    new_positions = len(data.positions)
-
-    recent_fraction = max(
-        RECENT_BATCH_FRACTION,
-        1e-6,
-    )
-
-    num_steps_training = (new_positions / BATCH_SIZE) * EPOCHS_PER_GEN / recent_fraction
-
-    num_steps_training = max(
-        num_steps_training,
-        MIN_TRAINING_STEPS,
-    )
-
-    return int(num_steps_training)
-
-
-def initialise_samplers(loopbuf):
+def initialise_samplers(loopbuf, train_batch_size=BATCH_SIZE, recent_files=1):
     train_sampler = loopbuf.sampler(
-        batch_size=BATCH_SIZE,
+        batch_size=train_batch_size,
         unroll_steps=None,
         include_final=False,
         random_symmetries=False,
@@ -1288,14 +1430,33 @@ def initialise_samplers(loopbuf):
         test=False,
     )
 
-    recent_train_sampler = loopbuf.sampler(
-        batch_size=BATCH_SIZE,
-        unroll_steps=None,
-        include_final=False,
-        random_symmetries=False,
-        only_last_gen=True,
-        test=False,
-    )
+    if recent_files <= 1:
+        recent_train_sampler = loopbuf.sampler(
+            batch_size=train_batch_size,
+            unroll_steps=None,
+            include_final=False,
+            random_symmetries=False,
+            only_last_gen=True,
+            test=False,
+        )
+    else:
+        # The same sampler LoopBuffer.sampler builds for only_last_gen, over
+        # every file since the last round instead of the newest one.
+        group = DataGroup.from_files(
+            loopbuf.game,
+            loopbuf.files[-recent_files:],
+            0.0,
+            1 - loopbuf.test_fraction,
+        )
+        recent_train_sampler = PositionSampler(
+            group,
+            train_batch_size,
+            unroll_steps=None,
+            include_final=False,
+            include_final_for_each=False,
+            random_symmetries=False,
+            threads=1,
+        )
 
     test_sampler = loopbuf.sampler(
         batch_size=BATCH_SIZE,
@@ -1323,7 +1484,7 @@ def initialise_samplers(loopbuf):
     )
 
 
-def initialise_startup_samplers(loopbuf):
+def initialise_startup_samplers(loopbuf, train_batch_size=BATCH_SIZE):
     """
     Startup-specific samplers.
 
@@ -1333,7 +1494,7 @@ def initialise_startup_samplers(loopbuf):
     training is a bootstrap operation, not a full training generation.
     """
     train_sampler = loopbuf.sampler(
-        batch_size=BATCH_SIZE,
+        batch_size=train_batch_size,
         unroll_steps=None,
         include_final=False,
         random_symmetries=False,

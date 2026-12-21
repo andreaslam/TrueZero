@@ -306,7 +306,7 @@ class CandidateUsesEmaTests(unittest.TestCase):
                 train_settings=None,
                 op=op,
                 log=mock.Mock(),
-                data=None,
+                new_positions=0,
                 ema=ema,
             )
 
