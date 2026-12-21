@@ -165,6 +165,20 @@ WEIGHT_DECAY = 1e-4
 # ~4 optimiser steps per generation, so 0.95 averages over ~5 generations.
 EMA_DECAY = None
 
+# Automatic training batch size. BATCH_SIZE stays the reference batch: the one
+# LR_PEAK, LR_*_STEPS, MIN_TRAINING_STEPS, STARTUP_TRAINING_STEPS and
+# EMA_DECAY are stated for, and the batch every test metric uses. At start-up
+# the trainer finds the largest power-of-two batch, up to AUTO_BATCH_MAX, whose
+# forward and backward pass peaks under AUTO_BATCH_MEMORY_FRACTION of the GPU's
+# total memory (self-play and gating share the GPU). Each round then uses the
+# largest such batch that its sample budget fills at least
+# MIN_BATCHES_PER_ROUND times, so samples per position do not change; the LR
+# scales by sqrt(batch / BATCH_SIZE) (square-root rule for Adam).
+AUTO_BATCH_SIZE = True
+AUTO_BATCH_MAX = 16384
+AUTO_BATCH_MEMORY_FRACTION = 0.3
+MIN_BATCHES_PER_ROUND = 2
+
 assert BATCH_SIZE > 0 and (BATCH_SIZE & (BATCH_SIZE - 1)) == 0
 
 data_dir("hidden")
@@ -203,7 +217,37 @@ def optimizer_step_count(op):
     return max((int(s["step"]) for s in op.state.values() if "step" in s), default=0)
 
 
-def apply_hyperparameters(op):
+def samples_trained(op):
+    """Training samples so far; older checkpoints count reference batches."""
+    raise NotImplementedError
+
+
+def largest_fitting_batch(fits):
+    """Largest power of two in [BATCH_SIZE, AUTO_BATCH_MAX] with fits(batch)."""
+    raise NotImplementedError
+
+
+def probe_batch(model, batch_size, device):
+    """Peak bytes of one forward and backward pass; leaves the model as it was."""
+    raise NotImplementedError
+
+
+def memory_batch_cap(model, device):
+    """The largest training batch this device's memory allows."""
+    raise NotImplementedError
+
+
+def round_target_samples(new_positions):
+    """Training samples for a round on `new_positions` new positions."""
+    raise NotImplementedError
+
+
+def plan_round(target_samples, cap):
+    """(batch size, optimiser steps) for a round of `target_samples` samples."""
+    raise NotImplementedError
+
+
+def apply_hyperparameters(op, batch_size=BATCH_SIZE):
     """Set the LR and weight decay of every parameter group for the next step.
 
     Called before every step, so the constants win over the values that
@@ -231,7 +275,7 @@ class WeightEMA:
         self.state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
     @torch.no_grad()
-    def update(self, model):
+    def update(self, model, ref_steps=1.0):
         for k, v in model.state_dict().items():
             avg = self.state[k]
             if avg.is_floating_point():
@@ -1064,6 +1108,7 @@ def train_startup(
     train_sampler,
     num_steps_training,
     ema=None,
+    batch_size=BATCH_SIZE,
 ):
     """
     Startup bootstrap training.
@@ -1215,6 +1260,7 @@ def train_net(
     recent_train_sampler,
     num_steps_training,
     ema=None,
+    batch_size=BATCH_SIZE,
 ):
     recent_interval = max(
         1,
@@ -1278,7 +1324,7 @@ def get_num_steps_training(data):
     return int(num_steps_training)
 
 
-def initialise_samplers(loopbuf):
+def initialise_samplers(loopbuf, train_batch_size=BATCH_SIZE):
     train_sampler = loopbuf.sampler(
         batch_size=BATCH_SIZE,
         unroll_steps=None,
@@ -1323,7 +1369,7 @@ def initialise_samplers(loopbuf):
     )
 
 
-def initialise_startup_samplers(loopbuf):
+def initialise_startup_samplers(loopbuf, train_batch_size=BATCH_SIZE):
     """
     Startup-specific samplers.
 
