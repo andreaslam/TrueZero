@@ -60,10 +60,12 @@ class ProbeTests(unittest.TestCase):
 
 
 class PlanRoundTests(unittest.TestCase):
-    def test_normal_file_keeps_todays_batch_and_steps(self):
-        # 25k positions * 0.15 / 0.5 = 7,500 samples: 3.66 batches, floor of 4.
+    def test_normal_file_keeps_todays_samples(self):
+        # 25k positions * 0.15 / 0.5 = 7,500 samples, raised to the floor of
+        # MIN_TRAINING_STEPS reference batches: 8,192, filled twice by 4096.
         target = client.round_target_samples(25_000)
-        self.assertEqual(client.plan_round(target, cap=16384), (2048, 4))
+        self.assertEqual(target, 8192)
+        self.assertEqual(client.plan_round(target, cap=16384), (4096, 2))
         self.assertEqual(client.plan_round(target, cap=2048), (2048, 4))
 
     def test_large_budget_uses_the_largest_batch_it_fills_twice(self):
