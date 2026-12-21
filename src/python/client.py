@@ -20,6 +20,8 @@ warnings.filterwarnings(
     "ignore", message=r"`torch\.jit\.(load|save)` is deprecated", category=FutureWarning
 )
 from lib.data.file import DataFile
+from lib.data.group import DataGroup
+from lib.data.sampler import PositionSampler
 from lib.games import Game
 from lib.logger import Logger
 from lib.loop import LoopBuffer
@@ -180,6 +182,12 @@ AUTO_BATCH_MAX = 16384
 AUTO_BATCH_MEMORY_FRACTION = 0.3
 MIN_BATCHES_PER_ROUND = 2
 
+# Train a round only once this many new positions have arrived since the last
+# round, so small self-play files (cheap to lose on a disconnect) can still
+# make large, infrequent rounds. A round's sample budget and its recent-data
+# batches cover every file since the last round. 0 trains on every file.
+MIN_POSITIONS_PER_ROUND = 0
+
 assert BATCH_SIZE > 0 and (BATCH_SIZE & (BATCH_SIZE - 1)) == 0
 
 data_dir("hidden")
@@ -298,6 +306,23 @@ def plan_round(target_samples, cap):
     while batch * 2 <= cap and target_samples / (batch * 2) >= MIN_BATCHES_PER_ROUND:
         batch *= 2
     return batch, int(target_samples / batch)
+
+
+class RoundAccumulator:
+    """New positions and files received since the last training round."""
+
+    def __init__(self, min_positions):
+        raise NotImplementedError
+
+    def add(self, positions):
+        raise NotImplementedError
+
+    def due(self):
+        raise NotImplementedError
+
+    def take(self):
+        """(positions, files) since the last round; starts a new round."""
+        raise NotImplementedError
 
 
 def apply_hyperparameters(op, batch_size=BATCH_SIZE):
@@ -1034,6 +1059,8 @@ def full_train_and_send(
     startup=False,
     ema=None,
     batch_cap=BATCH_SIZE,
+    new_positions=None,
+    new_files=1,
 ):
     if loopbuf.position_count < MIN_BUFFER_TO_TRAIN:
         return None
@@ -1364,7 +1391,7 @@ def train_net(
     recent_train_sampler.close()
 
 
-def initialise_samplers(loopbuf, train_batch_size=BATCH_SIZE):
+def initialise_samplers(loopbuf, train_batch_size=BATCH_SIZE, recent_files=1):
     train_sampler = loopbuf.sampler(
         batch_size=train_batch_size,
         unroll_steps=None,
