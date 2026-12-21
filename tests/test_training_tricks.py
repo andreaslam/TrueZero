@@ -94,8 +94,9 @@ class HyperparameterTests(unittest.TestCase):
         one_step(self.model, op)
         saved = op.state_dict()
 
-        with mock.patch.object(client, "WEIGHT_DECAY", 0.01), mock.patch.object(
-            client, "LR_DROP_STEPS", (1,)
+        with (
+            mock.patch.object(client, "WEIGHT_DECAY", 0.01),
+            mock.patch.object(client, "LR_DROP_STEPS", (1,)),
         ):
             op2 = client.create_optimizer(self.model)
             op2.load_state_dict(saved)
@@ -289,13 +290,14 @@ class CandidateUsesEmaTests(unittest.TestCase):
             seen["tested"] = weights(m)
 
         loopbuf = mock.Mock(position_count=client.MIN_BUFFER_TO_TRAIN)
-        with mock.patch.object(
-            client, "initialise_samplers", return_value=(None,) * 4
-        ), mock.patch.object(client, "train_net"), mock.patch.object(
-            client, "save_trainer_state"
-        ), mock.patch.object(client, "test_net", side_effect=fake_test), mock.patch.object(
-            client, "save_candidate_net", side_effect=fake_save
-        ), mock.patch.object(client, "send_new_net", side_effect=fake_send):
+        with (
+            mock.patch.object(client, "initialise_samplers", return_value=(None,) * 4),
+            mock.patch.object(client, "train_net"),
+            mock.patch.object(client, "save_trainer_state"),
+            mock.patch.object(client, "test_net", side_effect=fake_test),
+            mock.patch.object(client, "save_candidate_net", side_effect=fake_save),
+            mock.patch.object(client, "send_new_net", side_effect=fake_send),
+        ):
             result = client.full_train_and_send(
                 model=model,
                 starting_gen=6,
