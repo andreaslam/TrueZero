@@ -298,8 +298,12 @@ def free_replay_space(loopbuf):
     for base in listed:
         if base in window or not os.path.exists(base + ".bin"):
             continue
-        for ext in (".json", ".off", ".bin"):
-            delete_file_if_exists(base + ext)
+        try:
+            for ext in (".json", ".off", ".bin"):
+                delete_file_if_exists(base + ext)
+        except OSError as e:
+            print(f"[Warning] could not delete {base}: {e!r}")
+            continue
         print(f"[Disk] deleted {base}: outside the training window, disk nearly full")
         if not space_is_low():
             return
@@ -827,8 +831,9 @@ def main():
                 # Self-play always uses the last net that passed the gate.
                 # The training weights may have moved on since (a rejected
                 # candidate does not reset them), so never send `model`.
-                send_model_from_path(
+                answer_net_request(
                     accepted_model_path,
+                    pending_candidate_path,
                     device,
                     server,
                 )
@@ -1104,21 +1109,35 @@ def extract_incoming_data_given_bytes(
     # nanoseconds: two files arriving within the same second must not overwrite each other
     path = data_path(f"python_client_games/temp_games_{time.time_ns()}")
 
-    with open(path + ".bin", "wb") as file:
-        file.write(bin_data)
-
-    with open(path + ".off", "wb") as file:
-        file.write(off_data)
+    try:
+        free_replay_space(loopbuf)
+    except OSError as e:
+        print(f"[Warning] could not free disk space: {e!r}")
 
     decoded_string = meta_data.decode("utf-8")
     data = json.loads(decoded_string)
 
-    with open(path + ".json", "w") as file:
-        json.dump(
-            data,
-            file,
-            indent=4,
-        )
+    try:
+        with open(path + ".bin", "wb") as file:
+            file.write(bin_data)
+
+        with open(path + ".off", "wb") as file:
+            file.write(off_data)
+
+        with open(path + ".json", "w") as file:
+            json.dump(
+                data,
+                file,
+                indent=4,
+            )
+    except OSError:
+        # not in datafile.txt yet, so nothing else would ever delete these
+        for ext in (".json", ".off", ".bin"):
+            try:
+                delete_file_if_exists(path + ext)
+            except OSError:
+                pass
+        raise
 
     with open(DATAFILE_PATH, "a") as f:
         f.write(path + "\n")
@@ -1131,11 +1150,6 @@ def extract_incoming_data_given_bytes(
         log,
         data,
     )
-
-    try:
-        free_replay_space(loopbuf)
-    except OSError as e:
-        print(f"[Warning] could not free disk space: {e!r}")
 
     print(
         "[loaded files] buffer size:",
@@ -1744,6 +1758,18 @@ def send_model_from_path(
         server,
         force=True,
     )
+
+
+def answer_net_request(accepted_path, pending_path, device, server):
+    """Send the accepted net, then the candidate still waiting for a verdict.
+
+    The server asks each time the trainer connects. After a dropped connection the
+    candidate or its verdict may have been lost, and training waits for that verdict.
+    """
+    send_model_from_path(accepted_path, device, server)
+    if pending_path is not None:
+        print(f"[Training] Sending the pending candidate again: {pending_path}")
+        send_model_from_path(pending_path, device, server)
 
 
 def load_previous_data(

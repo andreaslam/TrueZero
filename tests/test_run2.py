@@ -163,6 +163,65 @@ class ReplaySpaceTests(TempRoot):
             client.free_replay_space(self.loopbuf)
         self.assertEqual(self.remaining(), [3, 4])
 
+    def test_a_locked_file_does_not_block_the_rest(self):
+        real_remove = os.remove
+
+        def remove(path):
+            if "g0." in str(path):
+                raise PermissionError("in use")
+            real_remove(path)
+
+        with self.disk(client.MIN_FREE_DISK_GB - 2), mock.patch("os.remove", remove):
+            client.free_replay_space(self.loopbuf)
+        self.assertNotIn(1, self.remaining())
+        self.assertIn(0, self.remaining())
+
+    def test_space_is_freed_before_writing_and_a_failed_write_leaves_nothing(self):
+        events = []
+
+        def open_full_disk(path, mode="r", *args, **kwargs):
+            f = real_open(path, mode, *args, **kwargs)
+            if str(path).endswith(".off") and "w" in mode:
+                f.close()
+                events.append("write failed")
+                raise OSError(28, "No space left on device")
+            return f
+
+        real_open = open
+        message = {
+            "purpose": {
+                "JobSendData": [
+                    {"BinFile": [1, 2, 3]},
+                    {"OffFile": [1]},
+                    {"MetaDataFile": list(b"{}")},
+                ]
+            }
+        }
+        before = self.remaining()
+        with mock.patch.object(
+            client, "free_replay_space", lambda buf: events.append("freed")
+        ), mock.patch("builtins.open", open_full_disk):
+            with self.assertRaises(OSError):
+                client.extract_incoming_data_given_bytes(self.loopbuf, None, message)
+        self.assertEqual(events, ["freed", "write failed"])
+        games = os.listdir(client.data_path("python_client_games"))
+        self.assertEqual([g for g in games if g.startswith("temp_games")], [])
+        self.assertEqual(self.remaining(), before)
+
+
+class NetRequestTests(unittest.TestCase):
+    def sent(self, pending):
+        sent = []
+        with mock.patch.object(
+            client, "send_model_from_path", lambda path, *_: sent.append(path)
+        ):
+            client.answer_net_request("accepted.pt", pending, "cpu", None)
+        return sent
+
+    def test_a_candidate_without_a_verdict_is_sent_again_last(self):
+        self.assertEqual(self.sent("candidate.pt"), ["accepted.pt", "candidate.pt"])
+        self.assertEqual(self.sent(None), ["accepted.pt"])
+
 
 class SettingsTests(unittest.TestCase):
     def test_agreed_constants(self):
