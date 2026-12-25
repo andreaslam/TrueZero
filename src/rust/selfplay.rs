@@ -5,7 +5,10 @@ use crate::{
     debug_print,
     executor::Packet,
     mcts_trainer::get_move,
-    settings::SearchSettings,
+    mcts_trainer::{EvalMode, TypeRequest, VIRTUAL_LEAVES},
+    settings::{
+        CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings,
+    },
     uci::UCIMsg,
 };
 use cozy_chess::{Board, Color, GameStatus, Move};
@@ -16,6 +19,49 @@ use rand_distr::WeightedIndex;
 use std::time::Instant;
 use tokio::sync::watch;
 // selfplay code
+
+/// Executors sharing the GPU in self-play (`main`): one prepares and unpacks a batch while the
+/// other's batch is being evaluated.
+pub const NUM_EXECUTORS: usize = 2;
+
+/// Games sample moves in proportion to visits for this many plies, then play the most visited.
+pub const TEMPERATURE_CUTOFF_PLIES: usize = 30;
+
+/// Games still undecided after this many plies are stopped and stored as a draw by move limit
+/// (`hit_move_limit`, as kZero does).
+pub const MAX_GAME_PLIES: usize = 400;
+
+/// Search settings for generating training games.
+pub fn self_play_settings() -> SearchSettings {
+    SearchSettings {
+        fpu: FPUSettings {
+            root_fpu: FpuMode::Fixed(1.0),
+            children_fpu: FpuMode::Relative(0.0),
+        },
+        wdl: EvalMode::Wdl,
+        moves_left: Some(MovesLeftSettings {
+            moves_left_weight: 0.05,
+            moves_left_clip: 20.0,
+            moves_left_sharpness: 0.5,
+        }),
+        c_puct: CPUCTSettings {
+            root_c_puct: 2.0,
+            children_c_puct: 2.0,
+        },
+        max_nodes: Some(800),
+        alpha: 0.3,
+        eps: 0.25,
+        search_type: TypeRequest::TrainerSearch(None),
+        // exponents: the search uses p^pst. Below 1 flattens the policy, above 1 sharpens it.
+        // kZero: root p^(1/1.4), children unchanged.
+        pst: PSTSettings {
+            root_pst: 0.71,
+            children_pst: 1.0,
+        },
+        batch_size: VIRTUAL_LEAVES,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CollectorMessage {
     FinishedGame(Simulation),
@@ -56,7 +102,7 @@ impl DataGen {
             .name()
             .unwrap_or("unnamed")
             .to_owned();
-        while bs.status() == GameStatus::Ongoing {
+        while bs.status() == GameStatus::Ongoing && positions.len() < MAX_GAME_PLIES {
             wait_until_resumed(&mut pause_receiver).await;
 
             let (stop_receiver, stop_task) = match pause_receiver.as_ref() {
@@ -92,8 +138,7 @@ impl DataGen {
 
             wait_until_resumed(&mut pause_receiver).await;
             let _elapsed = _sw.elapsed().as_nanos() as f32 / 1e9;
-            // sample for the first 30 full moves (60 plies), then play greedily.
-            const TEMPERATURE_CUTOFF_PLIES: usize = 60;
+            // sample for the opening plies, then play greedily.
             let final_mv = if positions.len() >= TEMPERATURE_CUTOFF_PLIES {
                 // tau -> 0: pick the most-visited move (already returned as `mv`)
                 mv

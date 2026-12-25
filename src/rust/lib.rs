@@ -40,7 +40,7 @@ mod tests {
     use boardmanager::BoardStack;
     use cozy_chess::{Board, Color, GameStatus, Move, Piece, Square};
     use mcts_trainer::{EvalMode, Node, Tree, TypeRequest};
-    use settings::{CPUCTSettings, FPUSettings, PSTSettings, SearchSettings};
+    use settings::{CPUCTSettings, FPUSettings, FpuMode, PSTSettings, SearchSettings};
 
     extern crate flume;
 
@@ -213,8 +213,8 @@ mod tests {
                 children_c_puct: 2.0,
             },
             fpu: FPUSettings {
-                root_fpu: 0.1,
-                children_fpu: 0.1,
+                root_fpu: FpuMode::Fixed(0.1),
+                children_fpu: FpuMode::Fixed(0.1),
             },
             pst: PSTSettings {
                 root_pst: 1.75,
@@ -267,8 +267,8 @@ mod tests {
         let settings = create_search_settings();
         let node = Node::new(0.5, None, None);
         assert_eq!(
-            settings.fpu.root_fpu,
-            node.puct_formula(1, 2.0, Color::White, settings)
+            0.1,
+            node.puct_formula(1, 2.0, 0.9, Color::White, settings)
         )
     }
 
@@ -277,8 +277,8 @@ mod tests {
     fn test_root_settings_apply_to_root_children() {
         let mut settings = create_search_settings();
         settings.fpu = FPUSettings {
-            root_fpu: 0.7,
-            children_fpu: -0.3,
+            root_fpu: FpuMode::Fixed(0.7),
+            children_fpu: FpuMode::Fixed(-0.3),
         };
         settings.c_puct = CPUCTSettings {
             root_c_puct: 4.0,
@@ -288,8 +288,8 @@ mod tests {
         let deeper_child = Node::new(0.5, Some(5), None);
 
         // parent_visits = 1 makes U = 0, so PUCT is exactly the FPU
-        assert_eq!(root_child.puct_formula(1, 2.0, Color::White, settings), 0.7);
-        assert_eq!(deeper_child.puct_formula(1, 2.0, Color::White, settings), -0.3);
+        assert_eq!(root_child.puct_formula(1, 2.0, 0.9, Color::White, settings), 0.7);
+        assert_eq!(deeper_child.puct_formula(1, 2.0, 0.9, Color::White, settings), -0.3);
 
         // U = c_puct * P * sqrt(parent_visits - 1) / (1 + visits) = c_puct * 0.5 * 2
         assert_eq!(root_child.get_u_val(5, settings), 4.0);
@@ -320,7 +320,6 @@ mod tests {
     use executor::{Packet, ReturnMessage, ReturnPacket};
     use lru::LruCache;
     use std::num::NonZeroUsize;
-    use tch::{Device, Kind, Tensor};
 
     const STUB_SEARCH_NODES: u32 = 200;
 
@@ -337,11 +336,11 @@ mod tests {
     /// is uniform over legal moves
     fn spawn_stub_executor() -> flume::Sender<Packet> {
         let (send, recv) = flume::unbounded::<Packet>();
-        let policy_len = mvs::get_contents().len() as i64;
+        let policy_len = mvs::get_contents().len();
         std::thread::spawn(move || {
             for packet in recv.iter() {
-                let board_eval = Tensor::zeros([5], (Kind::Float, Device::Cpu));
-                let policy = Tensor::zeros([policy_len], (Kind::Float, Device::Cpu));
+                let board_eval = vec![0.0_f32; 5];
+                let policy = vec![0.0_f32; policy_len];
                 let _ = packet
                     .resender
                     .send(ReturnMessage::ReturnMessage(Ok(ReturnPacket {

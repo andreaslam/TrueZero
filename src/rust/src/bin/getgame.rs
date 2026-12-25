@@ -14,7 +14,7 @@ use tzrust::{
     },
     mcts::get_move,
     mcts_trainer::{EvalMode, TypeRequest::TrainerSearch},
-    settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings, SearchSettings},
+    settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings},
 };
 
 fn main() {
@@ -46,8 +46,8 @@ fn main() {
     };
     let settings: SearchSettings = SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 1.0,
-            children_fpu: 0.0,
+            root_fpu: FpuMode::Fixed(1.0),
+            children_fpu: FpuMode::Fixed(0.0),
         },
 
         wdl: EvalMode::Wdl,

@@ -32,17 +32,36 @@ impl PSTSettings {
     }
 }
 
+/// First-play urgency: the Q assumed for a child that has no visits yet.
+#[derive(Clone, Debug, PartialEq, Copy)]
+pub enum FpuMode {
+    /// This value, whatever the position.
+    Fixed(f32),
+    /// The parent's own mean value for the side to move there, plus this offset (kZero).
+    Relative(f32),
+}
+
+impl FpuMode {
+    /// `parent_q`: the parent's mean value from the point of view of the side to move there.
+    pub fn value(self, parent_q: f32) -> f32 {
+        match self {
+            FpuMode::Fixed(value) => value,
+            FpuMode::Relative(offset) => parent_q + offset,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub struct FPUSettings {
-    pub root_fpu: f32,
-    pub children_fpu: f32,
+    pub root_fpu: FpuMode,
+    pub children_fpu: FpuMode,
 }
 impl FPUSettings {
     /// returns the default value of FPUSettings
     pub fn default(self) -> FPUSettings {
         FPUSettings {
-            root_fpu: 0.1,
-            children_fpu: 0.2,
+            root_fpu: FpuMode::Fixed(0.1),
+            children_fpu: FpuMode::Fixed(0.2),
         }
     }
 }

@@ -111,6 +111,10 @@ cd src/rust
 cargo run --bin server --release
 ```
 
+These three are enough: every new network goes straight to self-play. To make a new network beat the current one first, set `GATING` to `true` in `message_types.rs`, rebuild, and also run `cargo run --bin trainenginetest --release`.
+
+To start a new run, close every TrueZero program and change `RUN_NAME` in `client.py`. The next start of `client.py` moves the old `nets/`, `hidden/` and `log.npz` to `runs/before_<RUN_NAME>/`; later starts continue the run.
+
 ### Lichess bot
 
 `lichess` plays on Lichess with the networks supplied by the training server.

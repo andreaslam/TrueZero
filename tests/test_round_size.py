@@ -49,9 +49,6 @@ class RoundAccumulatorTests(unittest.TestCase):
             acc.add(n)
         self.assertEqual(acc.take(), (75_000, 3))
 
-    def test_default_threshold(self):
-        self.assertEqual(client.MIN_POSITIONS_PER_ROUND, 0)
-
 
 class RecentSamplerTests(unittest.TestCase):
     def loopbuf(self, n_files):

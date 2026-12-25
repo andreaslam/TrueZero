@@ -21,7 +21,7 @@ use tzrust::{
     mcts::get_move,
     mcts_trainer::{EvalMode, TypeRequest},
     selfplay::CollectorMessage,
-    settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings, SearchSettings},
+    settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings},
     uci::{check_castling_move_on_output, time_to_nodes, UCIMsg},
 };
 
@@ -410,8 +410,8 @@ fn to_color(color: LichessColor) -> Color {
 fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
     SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 0.5,
-            children_fpu: 0.5,
+            root_fpu: FpuMode::Fixed(0.5),
+            children_fpu: FpuMode::Fixed(0.5),
         },
         wdl: EvalMode::Wdl,
         moves_left: Some(MovesLeftSettings {

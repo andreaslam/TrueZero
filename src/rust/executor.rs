@@ -1,7 +1,8 @@
 use crate::{
     debug_print,
-    decoder::eval_state,
-    mcts_trainer::{Net, NetSource}, selfplay::CollectorMessage,
+    decoder::{eval_state, eval_state_on_device, softmax, INPUT_LEN},
+    mcts_trainer::{Net, NetSource},
+    selfplay::CollectorMessage,
     utils::TimeStampDebugger,
 };
 
@@ -15,24 +16,26 @@ use std::{
     process,
     time::{Duration, Instant},
 };
-use tch::Tensor;
+use tch::{Device, Kind, Tensor};
 
 pub const TEMP_NETWORK_PREFIX: &str = "tz_temp_net_";
 
 pub struct Packet {
-    pub job: Tensor,
+    /// One position's network input, `INPUT_LEN` floats (see `decoder::board_input`).
+    pub job: Vec<f32>,
     pub resender: Sender<ReturnMessage>,
     pub id: String,
 }
 
 pub struct ExecutorPacket {
-    pub job: VecDeque<Tensor>,
+    pub job: VecDeque<Vec<f32>>,
     pub resenders: VecDeque<Sender<ReturnMessage>>,
     pub id: VecDeque<String>,
 }
 
 pub struct ReturnPacket {
-    pub packet: (Tensor, Tensor),
+    /// (value head row, policy head row) for this position, as raw network outputs.
+    pub packet: (Vec<f32>, Vec<f32>),
     pub id: String,
 }
 
@@ -67,7 +70,7 @@ fn handle_new_graph(
 /// Normally the queue empties (or the batch fills) long before this; it only bounds the wait
 /// of the first request if requests kept arriving as fast as they are taken. It is checked
 /// against the clock, never slept on, so it adds no OS timer tick.
-pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(2);
+pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(10);
 
 /// Takes the next batch of requests from `receiver` without any timed wait.
 ///
@@ -130,6 +133,187 @@ fn handle_requests(
     }
 }
 
+/// Host-side buffers reused for every batch, so evaluating a batch allocates no large host memory
+/// (Lc0's CUDA backend does the same). On CUDA they are pinned, so copies to and from the GPU go
+/// straight to and from them.
+struct BatchBuffers {
+    capacity: usize,
+    /// `[capacity, INPUT_LEN]`
+    input: Tensor,
+    /// `[capacity, value width]` and `[capacity, policy width]`, created on the first batch, when
+    /// the widths of the network's outputs are known.
+    outputs: Option<(Tensor, Tensor)>,
+    device: Device,
+}
+
+impl BatchBuffers {
+    fn new(capacity: usize, device: Device) -> Self {
+        BatchBuffers {
+            capacity,
+            input: Self::host_buffer(capacity, INPUT_LEN, device),
+            outputs: None,
+            device,
+        }
+    }
+
+    fn host_buffer(rows: usize, width: usize, device: Device) -> Tensor {
+        let t = Tensor::zeros([rows as i64, width as i64], (Kind::Float, Device::Cpu));
+        match device {
+            Device::Cuda(_) => t.pin_memory(device),
+            _ => t,
+        }
+    }
+
+    /// Copies the inputs into the start of the input buffer and returns a view of the filled rows.
+    fn fill_input(&mut self, inputs: &[Vec<f32>]) -> Tensor {
+        assert!(inputs.len() <= self.capacity, "batch larger than buffers");
+        // Safety: `input` is a contiguous f32 CPU buffer owned by this struct, and the views
+        // handed out for the previous batch are gone (the network has finished with them).
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(self.input.data_ptr() as *mut f32, self.input.numel())
+        };
+        for (row, input) in buf.chunks_exact_mut(INPUT_LEN).zip(inputs) {
+            row.copy_from_slice(input);
+        }
+        self.input
+            .narrow(0, 0, inputs.len() as i64)
+            .reshape([-1, 21, 8, 8])
+    }
+
+    /// Copies the network outputs for `n` positions into the output buffers and returns them as
+    /// flat row-major slices.
+    fn read_outputs(&mut self, value: &Tensor, policy: &Tensor, n: usize) -> (&[f32], &[f32]) {
+        let value = value.reshape([n as i64, -1]);
+        let policy = policy.reshape([n as i64, -1]);
+        let (vw, pw) = (value.size()[1], policy.size()[1]);
+        let fits = matches!(&self.outputs, Some((v, p)) if v.size()[1] == vw && p.size()[1] == pw);
+        if !fits {
+            self.outputs = Some((
+                Self::host_buffer(self.capacity, vw as usize, self.device),
+                Self::host_buffer(self.capacity, pw as usize, self.device),
+            ));
+        }
+        let (v_buf, p_buf) = self.outputs.as_ref().unwrap();
+        // copy_ also converts the kind, so half-precision outputs land as f32
+        v_buf.narrow(0, 0, n as i64).copy_(&value);
+        p_buf.narrow(0, 0, n as i64).copy_(&policy);
+        // Safety: contiguous f32 CPU buffers of `capacity` rows, borrowed for as long as `self`.
+        unsafe {
+            (
+                std::slice::from_raw_parts(v_buf.data_ptr() as *const f32, n * vw as usize),
+                std::slice::from_raw_parts(p_buf.data_ptr() as *const f32, n * pw as usize),
+            )
+        }
+    }
+}
+
+/// The largest difference in any decoded output (value, WDL, policy probabilities) that half
+/// precision may cause.
+const HALF_PRECISION_TOLERANCE: f32 = 0.02;
+
+/// Largest difference between two sets of raw network outputs once decoded as the search does.
+/// `None` if anything is not finite or the sizes differ.
+fn output_difference(a: (&[f32], &[f32]), b: (&[f32], &[f32]), rows: usize) -> Option<f32> {
+    let decode = |(value, policy): (&[f32], &[f32])| -> Vec<f32> {
+        let (vw, pw) = (value.len() / rows, policy.len() / rows);
+        let mut decoded = Vec::with_capacity(value.len() + policy.len());
+        for row in 0..rows {
+            let v = &value[row * vw..(row + 1) * vw];
+            decoded.push(v[0].tanh());
+            decoded.extend(softmax(&v[1..4]));
+            decoded.extend(softmax(&policy[row * pw..(row + 1) * pw]));
+        }
+        decoded
+    };
+    let (a, b) = (decode(a), decode(b));
+    if a.len() != b.len() || a.iter().chain(&b).any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max))
+}
+
+/// Evaluates a batch, in half precision (autocast) if asked. Only CUDA networks run in half
+/// precision; every other device goes through `eval_state`.
+fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
+    match net.device {
+        Device::Cuda(_) => tch::autocast(half, || eval_state_on_device(input, net)),
+        _ => eval_state(input, net),
+    }
+}
+
+/// Whether to run `net` in half precision: on CUDA, if it gives the same answers as full precision
+/// on `inputs`, a real batch. Decided again for every network, since a later one may overflow.
+fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[Vec<f32>]) -> bool {
+    if !matches!(net.device, Device::Cuda(_)) {
+        return false;
+    }
+    let n = inputs.len();
+    let mut run = |half: bool| -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
+        let input = buffers.fill_input(inputs);
+        let (value, policy) = evaluate(input, net, half)?;
+        let (value, policy) = buffers.read_outputs(&value, &policy, n);
+        Ok((value.to_vec(), policy.to_vec()))
+    };
+    let difference = match (run(false), run(true)) {
+        (Ok(full), Ok(half)) => output_difference((&full.0, &full.1), (&half.0, &half.1), n),
+        (_, Err(e)) => {
+            eprintln!("[Executor][Warning] half precision failed: {e}");
+            None
+        }
+        (Err(e), _) => panic!("Evaluation failed: {e}"),
+    };
+    let safe = difference.is_some_and(|d| d <= HALF_PRECISION_TOLERANCE);
+    println!(
+        "[Executor] half precision {} (largest output difference {:?} over {n} positions)",
+        if safe { "ON" } else { "OFF" },
+        difference
+    );
+    safe
+}
+
+/// Where an executor's time goes, printed every `STATS_INTERVAL`: a large `waiting` share means the
+/// games cannot keep the executor fed, a large `unpack` share means the CPU side is holding it up.
+struct ExecutorStats {
+    start: Instant,
+    batches: usize,
+    evals: usize,
+    waiting: Duration,
+    network: Duration,
+    unpack: Duration,
+}
+
+const STATS_INTERVAL: Duration = Duration::from_secs(30);
+
+impl ExecutorStats {
+    fn new() -> Self {
+        ExecutorStats {
+            start: Instant::now(),
+            batches: 0,
+            evals: 0,
+            waiting: Duration::ZERO,
+            network: Duration::ZERO,
+            unpack: Duration::ZERO,
+        }
+    }
+
+    fn print_if_due(&mut self, executor_id: usize) {
+        let elapsed = self.start.elapsed();
+        if elapsed < STATS_INTERVAL || self.batches == 0 {
+            return;
+        }
+        let share = |t: Duration| 100.0 * t.as_secs_f64() / elapsed.as_secs_f64();
+        println!(
+            "[Executor {executor_id}] {:.0} evals/s, mean batch {}, waiting {:.0}%, network {:.0}%, unpack {:.0}%",
+            self.evals as f64 / elapsed.as_secs_f64(),
+            self.evals / self.batches,
+            share(self.waiting),
+            share(self.network),
+            share(self.unpack),
+        );
+        *self = Self::new();
+    }
+}
+
 pub fn executor_main(
     net_receiver: Receiver<String>,
     tensor_receiver: Receiver<Packet>,
@@ -150,6 +334,9 @@ pub fn executor_main(
     let mut evaluation_time_taken_debugger = TimeStampDebugger::create_debug();
 
     let (handler_send, handler_recv) = flume::bounded::<ExecutorPacket>(1);
+    let mut buffers: Option<BatchBuffers> = None;
+    let mut half_precision: Option<bool> = None; // checked on each network's first batch
+    let mut stats = ExecutorStats::new();
 
     thread::scope(|s| {
         let _ = s
@@ -163,7 +350,7 @@ pub fn executor_main(
         loop {
             let mut selector = Selector::new();
             // begin_event_with_color("waiting_for_job", CL_ORANGE);
-            let _sw = Instant::now();
+            let wait_start = Instant::now();
             assert!(network.is_some() || !graph_disconnected);
 
             if !graph_disconnected {
@@ -176,11 +363,13 @@ pub fn executor_main(
             }
 
             let message = selector.wait();
+            stats.waiting += wait_start.elapsed();
 
             match message {
                 Message::StopServer => break,
                 Message::NewNetwork(Ok(graph)) => {
                     handle_new_graph(&mut network, Some(graph.into()), &thread_name, executor_id);
+                    half_precision = None;
                     match executor_ready_sender {
                         Some(ref sender) => sender.send(true).unwrap(),
                         None => {}
@@ -195,19 +384,33 @@ pub fn executor_main(
 
                     let network = network.as_mut().expect("Network should be available");
                     let batch_size = input_vec.len();
-                    let i_v = input_vec.make_contiguous();
-                    let input_tensors = Tensor::cat(i_v, 0);
+                    let buffers = match &mut buffers {
+                        Some(b) if b.device == network.device => b,
+                        slot => slot.insert(BatchBuffers::new(max_batch_size, network.device)),
+                    };
+                    let inputs = &*input_vec.make_contiguous();
 
                     evaluation_time_taken_debugger.reset();
+                    let network_start = Instant::now();
+                    let half = *half_precision
+                        .get_or_insert_with(|| half_precision_is_safe(network, buffers, inputs));
                     let (board_eval, policy) =
-                        eval_state(input_tensors, network).expect("Evaluation failed");
+                        evaluate(buffers.fill_input(inputs), network, half)
+                            .expect("Evaluation failed");
+                    let (board_eval, policy) =
+                        buffers.read_outputs(&board_eval, &policy, batch_size);
+                    let value_width = board_eval.len() / batch_size;
+                    let policy_width = policy.len() / batch_size;
+                    let unpack_start = Instant::now();
+                    stats.network += unpack_start - network_start;
                     evaluation_time_taken_debugger.record("evaluation_time_taken", &thread_name);
                     evaluation_time_taken_debugger.reset();
                     match evals_per_sec_sender {
                         Some(ref sender) => {
-                            sender
-                                .send(CollectorMessage::ExecutorStatistics(batch_size))
-                                .unwrap();
+                            // never wait here: a collector busy writing a file must not
+                            // hold up the GPU for a statistic
+                            let _ = sender
+                                .try_send(CollectorMessage::ExecutorStatistics(batch_size));
                         }
                         None => {}
                     }
@@ -220,7 +423,10 @@ pub fn executor_main(
                         let id = id_vec
                             .pop_front()
                             .expect("There should be an ID for each job");
-                        let result = (board_eval.get(i as i64), policy.get(i as i64));
+                        let result = (
+                            board_eval[i * value_width..(i + 1) * value_width].to_vec(),
+                            policy[i * policy_width..(i + 1) * policy_width].to_vec(),
+                        );
                         let return_pack = ReturnPacket { packet: result, id };
                         if sender
                             .send(ReturnMessage::ReturnMessage(Ok(return_pack)))
@@ -233,8 +439,13 @@ pub fn executor_main(
                     }
 
                     packing_time_debugger.record("packing_time", &thread_name);
+                    stats.batches += 1;
+                    stats.evals += batch_size;
+                    stats.unpack += unpack_start.elapsed();
+                    if evals_per_sec_sender.is_some() {
+                        stats.print_if_due(executor_id);
+                    }
 
-                    drop(input_vec.drain(0..batch_size));
                     waiting_for_batch_debugger.reset();
                     packing_time_debugger.reset();
                 }
@@ -300,10 +511,15 @@ pub fn executor_static(
                     let mut output_senders = job.resenders;
 
                     let batch_size = min(max_batch_size, input_vec.len());
-                    let i_v = input_vec.make_contiguous();
-                    let input_tensors = Tensor::cat(&i_v[..batch_size], 0);
+                    let flat = input_vec.make_contiguous()[..batch_size].concat();
                     let (board_eval, policy) =
-                        eval_state(input_tensors, network).expect("Evaluation failed");
+                        eval_state(Tensor::from_slice(&flat), network).expect("Evaluation failed");
+                    let to_vec = |t: Tensor| {
+                        Vec::<f32>::try_from(t.to_kind(Kind::Float).reshape([-1])).unwrap()
+                    };
+                    let (board_eval, policy) = (to_vec(board_eval), to_vec(policy));
+                    let value_width = board_eval.len() / batch_size;
+                    let policy_width = policy.len() / batch_size;
                     for i in 0..batch_size {
                         let sender = output_senders
                             .pop_front()
@@ -311,7 +527,10 @@ pub fn executor_static(
                         let id = id_vec
                             .pop_front()
                             .expect("There should be an ID for each job");
-                        let result = (board_eval.get(i as i64), policy.get(i as i64));
+                        let result = (
+                            board_eval[i * value_width..(i + 1) * value_width].to_vec(),
+                            policy[i * policy_width..(i + 1) * policy_width].to_vec(),
+                        );
                         let return_pack = ReturnPacket { packet: result, id };
                         if sender
                             .send(ReturnMessage::ReturnMessage(Ok(return_pack)))
@@ -330,7 +549,7 @@ pub fn executor_static(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_batch, collect_rest};
+    use super::{collect_batch, collect_rest, output_difference};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -430,5 +649,23 @@ mod tests {
         }
         let batch = collect_rest(&recv, 0, 2048, Instant::now() + super::MAX_COLLECT_TIME);
         assert_eq!(batch.len(), 2048);
+    }
+
+    #[test]
+    fn output_difference_compares_decoded_outputs_and_refuses_overflow() {
+        let value = [0.0, 1.0, 2.0, 3.0, 40.0];
+        let policy = [0.0, 1.0];
+        let same = output_difference((&value, &policy), (&value, &policy), 1);
+        assert_eq!(same, Some(0.0));
+
+        // tanh(0) = 0 against tanh(0.5)
+        let shifted = [0.5, 1.0, 2.0, 3.0, 40.0];
+        let difference = output_difference((&value, &policy), (&shifted, &policy), 1).unwrap();
+        assert!((difference - 0.5_f32.tanh()).abs() < 1e-6);
+
+        let overflowed = [0.0, f32::INFINITY];
+        assert_eq!(output_difference((&value, &policy), (&value, &overflowed), 1), None);
+        let nan = [f32::NAN, 1.0, 2.0, 3.0, 40.0];
+        assert_eq!(output_difference((&value, &policy), (&nan, &policy), 1), None);
     }
 }

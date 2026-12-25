@@ -15,7 +15,7 @@ use tzrust::{
     },
     mcts::get_move,
     mcts_trainer::{EvalMode, TypeRequest::NonTrainerSearch},
-    settings::{CPUCTSettings, FPUSettings, PSTSettings, SearchSettings},
+    settings::{CPUCTSettings, FPUSettings, FpuMode, PSTSettings, SearchSettings},
 };
 
 fn get_input(bs: &BoardStack) -> Move {
@@ -81,8 +81,8 @@ fn main() {
     // set up executor and sender pairs
     let settings: SearchSettings = SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 0.1,
-            children_fpu: 0.1,
+            root_fpu: FpuMode::Fixed(0.1),
+            children_fpu: FpuMode::Fixed(0.1),
         },
         wdl: EvalMode::Value,
         moves_left: None,

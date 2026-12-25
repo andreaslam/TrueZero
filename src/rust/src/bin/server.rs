@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tzrust::{
     debug_print,
-    message_types::{Entity, GateTesterResult, MessageServer, MessageType},
+    message_types::{Entity, GateTesterResult, MessageServer, MessageType, GATING},
 };
 
 fn net_checksum(data: &[u8]) -> String {
@@ -562,6 +562,41 @@ fn handle_client(
 
                         if latest_checksum.as_deref() == Some(checksum.as_str()) {
                             println!("[Server] Ignoring duplicate latest net {}", checksum);
+
+                            *transfer_in_progress = false;
+                            recv_msg.clear();
+                            continue;
+                        }
+
+                        if !GATING {
+                            // Every net goes straight to self-play. The trainer waits for a
+                            // verdict on its candidate, so tell it that this one passed.
+                            *latest = Some(data.clone());
+                            *latest_checksum = Some(checksum.clone());
+                            *h0_sent = true;
+
+                            let release = to_wire(&MessageServer {
+                                purpose: MessageType::NewNetworkData(data),
+                            });
+                            let n_datagens = write_to_live_streams(
+                                &mut datagen_streams.lock().unwrap(),
+                                &release,
+                            );
+                            println!(
+                                "[Server] Net {} sent to {} data generator(s) (no gate)",
+                                checksum, n_datagens
+                            );
+
+                            let accepted = to_wire(&MessageServer {
+                                purpose: MessageType::TestResult(GateTesterResult {
+                                    elo: (0.0, 0.0, 0.0),
+                                    accept_new_net: true,
+                                }),
+                            });
+                            write_to_live_streams(
+                                &mut training_streams.lock().unwrap(),
+                                &accepted,
+                            );
 
                             *transfer_in_progress = false;
                             recv_msg.clear();
