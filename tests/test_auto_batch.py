@@ -20,6 +20,30 @@ import client
 import network
 
 
+# These tests check the mechanisms, so they pin the values the expectations are stated for
+# instead of following the settings of the current run (tests/test_run2.py checks those).
+_PINNED = {
+    "LR_PEAK": 1e-3,
+    "LR_WARMUP_STEPS": 0,
+    "LR_DROP_STEPS": (),
+    "LR_DROP_FACTOR": 0.1,
+    "WEIGHT_DECAY": 1e-4,
+    "EMA_DECAY": None,
+    "MIN_BATCHES_PER_ROUND": 2,
+}
+_patches = [mock.patch.object(client, k, v) for k, v in _PINNED.items()]
+
+
+def setUpModule():
+    for p in _patches:
+        p.start()
+
+
+def tearDownModule():
+    for p in _patches:
+        p.stop()
+
+
 def scripted_net(seed, num_hidden=8):
     torch.manual_seed(seed)
     return torch.jit.script(network.TrueNetXS(num_resBlocks=1, num_hidden=num_hidden))

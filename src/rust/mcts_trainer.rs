@@ -179,8 +179,7 @@ pub struct Tree {
 
 /// Default `SearchSettings::batch_size`, used by every search except UCI, which sets it from
 /// the `Threads` option. Leaves each search gathers per `Tree::step` before waiting for their evaluations
-/// (virtual-loss leaf batching). 1 is plain sequential MCTS, the default; set it to e.g. 8
-/// to opt in. Must be at least 1.
+/// (virtual-loss leaf batching). 1 is plain sequential MCTS. Must be at least 1.
 pub const VIRTUAL_LEAVES: usize = 8;
 
 /// name of the current generator thread, used to check each evaluation comes back to its sender
@@ -595,17 +594,20 @@ impl Tree {
                 .max_by(|a, b| {
                     let parent_moves_left =
                         curr_node.total_evaluation.moves_left / curr_node.visits as f32;
+                    let parent_q = curr_node.mean_q(input_b.board().side_to_move(), self.settings);
                     let a_node = &self.nodes[*a];
                     let b_node = &self.nodes[*b];
                     let a_puct = a_node.puct_formula(
                         parent_visits,
                         parent_moves_left,
+                        parent_q,
                         input_b.board().side_to_move(),
                         self.settings,
                     );
                     let b_puct = b_node.puct_formula(
                         parent_visits,
                         parent_moves_left,
+                        parent_q,
                         input_b.board().side_to_move(),
                         self.settings,
                     );
@@ -758,6 +760,8 @@ impl Tree {
                         parent_visits,
                         self.nodes[*parent].total_evaluation.moves_left
                             / self.nodes[*parent].visits as f32,
+                        self.nodes[*parent]
+                            .mean_q(!bs_clone.board().side_to_move(), self.settings),
                         !bs_clone.board().side_to_move(),
                         self.settings,
                     );
@@ -768,6 +772,10 @@ impl Tree {
                 puct = f32::NAN;
             }
         }
+
+        let parent_q = self.nodes[id].parent.map_or(f32::NAN, |parent| {
+            self.nodes[parent].mean_q(!bs_clone.board().side_to_move(), self.settings)
+        });
 
         let mv_n: String;
 
@@ -791,7 +799,7 @@ impl Tree {
             self.nodes[id].visits,
             self.nodes[id].total_evaluation.value,
             self.nodes[id].policy,
-            self.nodes[id].get_q_val(self.settings, relative_evaluation),
+            self.nodes[id].get_q_val(self.settings, relative_evaluation, parent_q),
             u,
             puct,
             self.nodes[id].children.len(),
@@ -874,8 +882,14 @@ impl Node {
 
     /// mean value of this node for the player choosing it (`relative_evaluation` must be from
     /// that player's point of view). Each virtual visit counts as a loss (-1) for that player,
-    /// so a pending leaf looks worse to the side that would pick it again.
-    pub fn get_q_val(&self, settings: SearchSettings, relative_evaluation: ZeroValuesPov) -> f32 {
+    /// so a pending leaf looks worse to the side that would pick it again. Without any visit it
+    /// is the first-play urgency, which may be relative to `parent_q` (see `FpuMode`).
+    pub fn get_q_val(
+        &self,
+        settings: SearchSettings,
+        relative_evaluation: ZeroValuesPov,
+        parent_q: f32,
+    ) -> f32 {
         let fpu = settings.fpu;
         let n = self.visits + self.virtual_visits;
         if n > 0 {
@@ -886,11 +900,21 @@ impl Node {
             (total - self.virtual_visits as f32) / (n as f32)
         } else {
             if self.is_root_or_root_child() {
-                fpu.root_fpu
+                fpu.root_fpu.value(parent_q)
             } else {
-                fpu.children_fpu
+                fpu.children_fpu.value(parent_q)
             }
         }
+    }
+
+    /// mean value over this node's real visits from `player`'s point of view (NaN if unvisited)
+    pub fn mean_q(&self, player: Color, settings: SearchSettings) -> f32 {
+        let total = self.total_evaluation.to_relative(player);
+        let total = match settings.wdl {
+            EvalMode::Wdl => total.wdl.w - total.wdl.l,
+            EvalMode::Value => total.value,
+        };
+        total / self.visits as f32
     }
 
     pub fn get_u_val(&self, parent_visits: u32, settings: SearchSettings) -> f32 {
@@ -905,11 +929,13 @@ impl Node {
     }
 
     /// `parent_visits` counts the parent's real and virtual visits; `player` is the side to
-    /// move at the parent, i.e. the side choosing this node
+    /// move at the parent, i.e. the side choosing this node; `parent_q` is the parent's
+    /// `mean_q` for that player
     pub fn puct_formula(
         &self,
         parent_visits: u32,
         parent_moves_left: f32,
+        parent_q: f32,
         player: Color,
         settings: SearchSettings,
     ) -> f32 {
@@ -917,7 +943,7 @@ impl Node {
 
         let relative_evaluation = self.total_evaluation.to_relative(player);
         let u = self.get_u_val(parent_visits, settings);
-        let q = self.get_q_val(settings, relative_evaluation);
+        let q = self.get_q_val(settings, relative_evaluation, parent_q);
         if let Some(weights) = settings.moves_left {
             let m = if self.visits == 0 {
                 0.0

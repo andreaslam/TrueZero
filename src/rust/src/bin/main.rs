@@ -20,10 +20,8 @@ use tzrust::{
     debug_print,
     executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
     fileformat::BinaryOutput,
-    mcts_trainer::{EvalMode, TypeRequest::TrainerSearch},
     message_types::{DataFileType, Entity, MessageServer, MessageType, Statistics},
-    selfplay::{CollectorMessage, DataGen},
-    settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings, SearchSettings},
+    selfplay::{self_play_settings, CollectorMessage, DataGen, NUM_EXECUTORS},
     utils::directory_exists,
 };
 
@@ -102,8 +100,7 @@ fn main() {
         .expect("Failed to send data");
     println!("Connected to server!");
 
-    let num_executors = 1;
-    // num_executors = max(min(tch::Cuda::device_count() as usize, num_executors), 1);
+    let num_executors = NUM_EXECUTORS;
     let batch_size = 2048;
     let num_generators = num_executors * batch_size * 2;
 
@@ -190,33 +187,7 @@ async fn generator_main(
     tensor_exe_send: Sender<Packet>,
     id: usize,
 ) {
-    let m_settings = MovesLeftSettings {
-        moves_left_weight: 0.05,
-        moves_left_clip: 20.0,
-        moves_left_sharpness: 0.5,
-    };
-
-    let settings: SearchSettings = SearchSettings {
-        fpu: FPUSettings {
-            root_fpu: 1.0,
-            children_fpu: 0.5,
-        },
-        wdl: EvalMode::Wdl,
-        moves_left: Some(m_settings),
-        c_puct: CPUCTSettings {
-            root_c_puct: 2.0,
-            children_c_puct: 2.0,
-        },
-        max_nodes: Some(1600),
-        alpha: 0.3,
-        eps: 0.25,
-        search_type: TrainerSearch(None),
-        pst: PSTSettings {
-            root_pst: 1.5,
-            children_pst: 1.5,
-        },
-        batch_size: tzrust::mcts_trainer::VIRTUAL_LEAVES,
-    };
+    let settings = self_play_settings();
 
     let nps_sender = sender_collector.clone();
 

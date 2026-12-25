@@ -1,6 +1,6 @@
 // UCI code based on https://github.com/official-monty/Monty
 use crate::dataformat::ZeroEvaluationAbs;
-use crate::settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings};
+use crate::settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings};
 use crate::{
     boardmanager::BoardStack,
     cache::CacheEntryKey,
@@ -535,8 +535,8 @@ fn handle_go(
 
     let settings: SearchSettings = SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 1.0,
-            children_fpu: 0.75,
+            root_fpu: FpuMode::Fixed(1.0),
+            children_fpu: FpuMode::Fixed(0.75),
         },
         wdl: EvalMode::Wdl,
         moves_left: Some(m_settings),

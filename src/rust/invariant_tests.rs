@@ -20,8 +20,11 @@ use crate::{
     },
     mcts_trainer::{EvalMode, Tree, TypeRequest, Wdl},
     mvs::get_contents,
-    selfplay::{CollectorMessage, DataGen},
-    settings::{CPUCTSettings, FPUSettings, PSTSettings, SearchSettings},
+    selfplay::{
+        self_play_settings, CollectorMessage, DataGen, MAX_GAME_PLIES, NUM_EXECUTORS,
+        TEMPERATURE_CUTOFF_PLIES,
+    },
+    settings::{CPUCTSettings, FPUSettings, FpuMode, PSTSettings, SearchSettings},
 };
 use cozy_chess::{Board, Color, Move};
 use lru::LruCache;
@@ -147,8 +150,8 @@ fn expected_priors(bs: &BoardStack, policy: StubPolicy) -> Vec<(Move, f32)> {
 fn settings(search_type: TypeRequest, nodes: u128) -> SearchSettings {
     SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 0.1,
-            children_fpu: 0.1,
+            root_fpu: FpuMode::Fixed(0.1),
+            children_fpu: FpuMode::Fixed(0.1),
         },
         wdl: EvalMode::Wdl,
         moves_left: None,
@@ -893,15 +896,15 @@ fn v4_virtual_loss_is_a_loss_for_the_side_choosing_the_move() {
         };
         let n = tree.nodes[child].visits as f32;
         let rel = tree.nodes[child].total_evaluation.to_relative(stm);
-        let q0 = tree.nodes[child].get_q_val(s, rel);
+        let q0 = tree.nodes[child].get_q_val(s, rel, 0.0);
         assert!(close(q0, w_pov / n, 1e-5), "{fen}: {q0} vs {}", w_pov / n);
         let parent_n = tree.nodes[0].visits;
-        let puct0 = tree.nodes[child].puct_formula(parent_n, 0.0, stm, s);
+        let puct0 = tree.nodes[child].puct_formula(parent_n, 0.0, 0.0, stm, s);
 
         for vv in 1..=3u32 {
             tree.add_virtual_visit(child);
             let rel = tree.nodes[child].total_evaluation.to_relative(stm);
-            let q = tree.nodes[child].get_q_val(s, rel);
+            let q = tree.nodes[child].get_q_val(s, rel, 0.0);
             let expected = (w_pov - vv as f32) / (n + vv as f32);
             assert!(
                 close(q, expected, 1e-5),
@@ -910,6 +913,7 @@ fn v4_virtual_loss_is_a_loss_for_the_side_choosing_the_move() {
             assert!(q < q0, "{fen} vv={vv}: virtual loss raised Q for {stm:?}");
             let puct = tree.nodes[child].puct_formula(
                 tree.nodes[0].visits + tree.nodes[0].virtual_visits,
+                0.0,
                 0.0,
                 stm,
                 s,
@@ -924,4 +928,111 @@ fn v4_virtual_loss_is_a_loss_for_the_side_choosing_the_move() {
             tree.remove_virtual_visit(child);
         }
     }
+}
+
+// ---- first-play urgency --------------------------------------------------------------------
+
+/// F1. A relative FPU gives an unvisited child the parent's mean W - L from the point of view of
+/// the side choosing the child, plus the offset, whichever colour is to move.
+#[test]
+fn f1_relative_fpu_is_the_parents_value_for_the_side_to_move() {
+    // White is a queen up in both positions; only the side to move differs
+    for (fen, sign) in [
+        ("4k3/8/8/8/8/8/8/3QK3 w - - 0 1", 1.0),
+        ("4k3/8/8/8/8/8/8/3QK3 b - - 0 1", -1.0),
+    ] {
+        let tree = search(fen, 60, StubValue::Material, StubPolicy::Uniform);
+        let mut s = tree.settings;
+        s.fpu = FPUSettings {
+            root_fpu: FpuMode::Relative(-0.1),
+            children_fpu: FpuMode::Relative(-0.1),
+        };
+        let stm = tree.board.board().side_to_move();
+        // White-absolute totals, so no `to_relative` in the expected value
+        let abs = tree.nodes[0].total_evaluation.wdl;
+        let white_q = (abs.w - abs.l) / tree.nodes[0].visits as f32;
+        assert!(white_q > 0.1, "{fen}: White should be winning, got {white_q}");
+
+        let parent_q = tree.nodes[0].mean_q(stm, s);
+        assert!(close(parent_q, sign * white_q, 1e-5), "{fen}");
+        let unvisited = crate::mcts_trainer::Node::new(0.0, Some(0), None);
+        let q = unvisited.puct_formula(tree.nodes[0].visits, 0.0, parent_q, stm, s);
+        assert!(close(q, sign * white_q - 0.1, 1e-5), "{fen}: {q}");
+    }
+}
+
+/// F2. With a relative FPU a search goes deeper: it no longer has to try every reply at a node
+/// that scores below a fixed optimistic FPU before it may follow the best one.
+#[test]
+fn f2_relative_fpu_does_not_widen_every_node() {
+    let widened = |children_fpu: FpuMode| {
+        let bs = BoardStack::new(Board::default());
+        let mut s = settings(TypeRequest::NonTrainerSearch, 800);
+        s.fpu.children_fpu = children_fpu;
+        let mut tree = Tree::new(bs, s);
+        let sender = spawn_stub(StubValue::Material, StubPolicy::Marked);
+        let mut cache = new_cache();
+        futures::executor::block_on(async {
+            while tree.nodes[0].visits < 800 {
+                tree.step(&sender, std::time::Instant::now(), 1, &mut cache).await;
+            }
+        });
+        // share of the replies tried at the root's most visited child
+        let top = tree.nodes[0].children.clone();
+        let top = top.max_by_key(|&c| tree.nodes[c].visits).unwrap();
+        let replies = tree.nodes[top].children.clone();
+        let tried = replies.clone().filter(|&c| tree.nodes[c].visits > 0).count();
+        tried as f32 / replies.len() as f32
+    };
+    let fixed = widened(FpuMode::Fixed(0.5));
+    let relative = widened(FpuMode::Relative(0.0));
+    assert_eq!(fixed, 1.0);
+    assert!(relative < 1.0, "relative FPU still tried every reply");
+}
+
+// ---- self-play configuration ---------------------------------------------------------------
+
+/// G1. An undecided game stops at `MAX_GAME_PLIES` and is stored as a draw by move limit.
+#[test]
+fn g1_long_games_stop_at_the_move_cap_as_draws() {
+    assert_eq!(MAX_GAME_PLIES, 400);
+    let sender = spawn_stub(StubValue::Constant, StubPolicy::Uniform);
+    // queens and rooks, random-ish play: some games run past the cap, none may exceed it.
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    let capped = (0..200)
+        .map(|_| play_selfplay_game(start, 2, &sender))
+        .inspect(|sim| assert!(sim.positions.len() <= MAX_GAME_PLIES))
+        .find(|sim| !sim.final_board.is_terminal())
+        .expect("no game reached the move cap");
+    assert_eq!(capped.positions.len(), MAX_GAME_PLIES);
+
+    let path = std::env::temp_dir().join(format!("tzrust-cap-{}", std::process::id()));
+    let mut out = BinaryOutput::new(&path, "chess").unwrap();
+    out.append(&capped).unwrap();
+    out.finish().unwrap();
+    let (records, _, json) = read_records(&path);
+    for ext in ["bin", "off", "json"] {
+        let _ = std::fs::remove_file(path.with_extension(ext));
+    }
+    assert_eq!(json["hit_move_limit"].as_f64(), Some(1.0));
+    for rec in &records {
+        let z = values_at(rec, FINAL);
+        assert_eq!((z.value, z.wdl.d), (0.0, 1.0));
+    }
+}
+
+/// G2. The settings agreed for run 2.
+#[test]
+fn g2_run_2_self_play_settings() {
+    let s = self_play_settings();
+    assert_eq!(NUM_EXECUTORS, 2);
+    assert_eq!(s.max_nodes, Some(800));
+    assert!(s.batch_size > 1, "virtual loss must be on");
+    assert_eq!((s.alpha, s.eps), (0.3, 0.25));
+    // kZero: root p^(1/1.4), children unchanged
+    assert_eq!((s.pst.root_pst, s.pst.children_pst), (0.71, 1.0));
+    assert_eq!(s.fpu.root_fpu, FpuMode::Fixed(1.0));
+    assert_eq!(s.fpu.children_fpu, FpuMode::Relative(0.0));
+    assert_eq!(TEMPERATURE_CUTOFF_PLIES, 30);
+    assert_eq!(s.search_type, TypeRequest::TrainerSearch(None));
 }

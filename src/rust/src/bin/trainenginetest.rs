@@ -39,7 +39,7 @@ use tzrust::{
     mcts::get_move,
     mcts_trainer::{EvalMode, TypeRequest::NonTrainerSearch},
     message_types::{Entity, GateTesterResult, MessageServer, MessageType},
-    settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings, SearchSettings},
+    settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings},
     utils::directory_exists,
 };
 
@@ -392,8 +392,8 @@ async fn worker_main(
 
     let settings: SearchSettings = SearchSettings {
         fpu: FPUSettings {
-            root_fpu: 0.6,
-            children_fpu: 0.6,
+            root_fpu: FpuMode::Fixed(0.6),
+            children_fpu: FpuMode::Fixed(0.6),
         },
 
         wdl: EvalMode::Wdl,

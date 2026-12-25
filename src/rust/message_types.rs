@@ -2,6 +2,11 @@
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// Whether a new net must beat the current one (`trainenginetest`) before self-play uses it.
+/// `false`: the server accepts every net the trainer sends, as AlphaZero and kZero do, and
+/// `trainenginetest` is not needed.
+pub const GATING: bool = true;
+
 #[cfg_attr(feature = "python", pyclass)]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct MessageServer {

@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import threading
 import time
@@ -199,10 +200,35 @@ LOG_NPZ_PATH = data_path("log.npz")
 # Architecture of tz_0, created when nets/ holds no tz_N.pt (a new run).
 NEW_NET_RES_BLOCKS = 10
 NEW_NET_HIDDEN = 128
+# A new RUN_NAME starts a new run: the first start moves the previous run's nets/, hidden/ and
+# log.npz to runs/before_<RUN_NAME>/. Later starts continue the run.
+RUN_NAME = "run2"
+RUN_MARKER_PATH = data_path("hidden/run_name.txt")
+
+# Accepted nets kept in nets/: the newest KEEP_LAST_NETS and every KEEP_EVERY_NETS-th.
+KEEP_LAST_NETS = 10
+KEEP_EVERY_NETS = 10
+
+# Below this much free disk, replay files that have left the training window are deleted,
+# oldest first. A full disk would silently stop training, because no new file can be stored.
+MIN_FREE_DISK_GB = 20
+
 TRAINER_STATE_PATH = data_path("hidden/trainer_state.pt")
 TRAINER_STATE_VERSION = 1
 
 LAST_SENT_NET_CHECKSUM = None
+
+
+def start_run():
+    raise NotImplementedError
+
+
+def thin_accepted_nets(promoted, gen, path):
+    raise NotImplementedError
+
+
+def free_replay_space(loopbuf):
+    raise NotImplementedError
 
 
 def create_optimizer(model):

@@ -24,7 +24,7 @@ use tzrust::{
         Packet,
     },
     mcts_trainer::{EvalMode, Tree, TypeRequest::NonTrainerSearch},
-    settings::{CPUCTSettings, FPUSettings, MovesLeftSettings, PSTSettings, SearchSettings},
+    settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings},
 };
 
 fn print_tree(tree: &Tree) {
@@ -144,8 +144,8 @@ fn main() {
 
         let settings = SearchSettings {
             fpu: FPUSettings {
-                root_fpu: 1.0,
-                children_fpu: 0.0,
+                root_fpu: FpuMode::Fixed(1.0),
+                children_fpu: FpuMode::Fixed(0.0),
             },
 
             wdl: EvalMode::Wdl,
