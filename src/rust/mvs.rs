@@ -1,4 +1,4 @@
-use cozy_chess::Move;
+use cozy_chess::{Move, Piece};
 use lazy_static::lazy_static;
 use std::str::FromStr;
 lazy_static! {
@@ -183,6 +183,35 @@ lazy_static! {
             .map(|&s| Move::from_str(s).unwrap())
             .collect()
     };
+}
+
+lazy_static! {
+    /// `CONTENTS_COZY` inverted: `slot(mv)` to policy index, `u16::MAX` where there is no move.
+    static ref MOVE_INDEX: Vec<u16> = {
+        let mut table = vec![u16::MAX; 64 * 64 * 5];
+        for (index, &mv) in CONTENTS_COZY.iter().enumerate() {
+            table[slot(mv).expect("policy move promotes to a pawn or king")] = index as u16;
+        }
+        table
+    };
+}
+
+fn slot(mv: Move) -> Option<usize> {
+    let promotion = match mv.promotion {
+        None => 0,
+        Some(Piece::Knight) => 1,
+        Some(Piece::Bishop) => 2,
+        Some(Piece::Rook) => 3,
+        Some(Piece::Queen) => 4,
+        Some(Piece::Pawn | Piece::King) => return None,
+    };
+    Some((mv.from as usize * 64 + mv.to as usize) * 5 + promotion)
+}
+
+/// Position of `mv` in `get_contents()`, without searching the list.
+pub fn move_to_index(mv: Move) -> Option<usize> {
+    let index = MOVE_INDEX[slot(mv)?];
+    (index != u16::MAX).then_some(index as usize)
 }
 
 pub fn get_contents() -> &'static [Move] {

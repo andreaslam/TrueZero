@@ -29,7 +29,6 @@ use crate::{
 use cozy_chess::{Board, Color, Move};
 use lru::LruCache;
 use std::num::NonZeroUsize;
-use tch::Tensor;
 
 // ---- the stub network ----------------------------------------------------------------------
 
@@ -99,12 +98,11 @@ fn spawn_stub(value: StubValue, policy: StubPolicy) -> flume::Sender<Packet> {
     let (send, recv) = flume::unbounded::<Packet>();
     std::thread::spawn(move || {
         for packet in recv.iter() {
-            let input = Vec::<f32>::try_from(packet.job.reshape([-1])).unwrap();
-            let (head, logits) = stub_outputs(&input, value, policy);
+            let (head, logits) = stub_outputs(&packet.job, value, policy);
             let _ = packet
                 .resender
                 .send(ReturnMessage::ReturnMessage(Ok(ReturnPacket {
-                    packet: (Tensor::from_slice(&head), Tensor::from_slice(&logits)),
+                    packet: (head.to_vec(), logits),
                     id: packet.id,
                 })));
         }
@@ -718,6 +716,7 @@ fn u1_go_nodes_sets_the_visit_limit() {
 //   V4  A virtual visit is a loss for the side choosing the move, in that side's frame:
 //       Q = (W_pov - vv) / (N + vv), at White- and Black-to-move parents alike. Real totals
 //       (stored White-absolute) are untouched.
+//   V5  The whole selection score equals kZero's formula while leaves are pending.
 // S1, S3 and B1 also run with k = 8.
 
 /// FNV-1a over every node's parent, move, visits, prior and value totals (bit-exact).
@@ -745,20 +744,35 @@ fn tree_fingerprint(tree: &Tree) -> u64 {
     h
 }
 
-/// V1. Fingerprints recorded from the sequential search before virtual loss was added, on the
-/// PR #38 tree plus the uv migration and UCI score commits (06a57f2).
+/// Hash of every node's parent, visits and move. Unlike `tree_fingerprint` it leaves out the
+/// floats, whose last bit depends on how softmax is computed.
+fn tree_shape(tree: &Tree) -> u64 {
+    let mut h = 0u64;
+    for node in &tree.nodes {
+        let parent = node.parent.map_or(9_999_999, |p| p as u64);
+        let mv = node.mv.map_or(0, |m| m.from as u64 * 64 + m.to as u64);
+        for x in [parent, node.visits as u64, mv] {
+            h = h.wrapping_mul(1_000_003) ^ x;
+        }
+    }
+    h
+}
+
+/// V1. Recorded from a search whose bit-exact fingerprints matched the sequential search before
+/// virtual loss was added, on the PR #38 tree plus the uv migration and UCI score commits
+/// (06a57f2).
 #[test]
 fn v1_one_leaf_per_step_reproduces_the_sequential_search() {
     let expected: [(u64, usize); 4] = [
-        (0xac90_dd71_4d59_6cdb, 10020),
-        (0x5c15_cb30_a7e8_3496, 10393),
-        (0x324b_9872_dcbd_a767, 8886),
-        (0xaa80_0657_323c_3786, 8886),
+        (0x5983_9d3c_fd18_dfbc, 10020),
+        (0xa2a2_5c19_1fb1_c359, 10393),
+        (0xd5f5_23f4_579c_8a4d, 8886),
+        (0x8945_d2be_9bd6_41f5, 8886),
     ];
-    for (fen, (fp, len)) in SEARCH_FENS.iter().zip(expected) {
+    for (fen, (shape, len)) in SEARCH_FENS.iter().zip(expected) {
         let tree = search(fen, 300, StubValue::Material, StubPolicy::Marked);
         assert_eq!(tree.nodes.len(), len, "{fen}");
-        assert_eq!(tree_fingerprint(&tree), fp, "{fen}");
+        assert_eq!(tree_shape(&tree), shape, "{fen}");
     }
 }
 
@@ -1035,4 +1049,181 @@ fn g2_run_2_self_play_settings() {
     assert_eq!(s.fpu.children_fpu, FpuMode::Relative(0.0));
     assert_eq!(TEMPERATURE_CUTOFF_PLIES, 30);
     assert_eq!(s.search_type, TypeRequest::TrainerSearch(None));
+}
+
+// ---- executor batch path -------------------------------------------------------------------
+
+/// `n` positions along one game.
+fn positions_along_a_game(n: usize) -> Vec<BoardStack> {
+    let mut bs = BoardStack::new(Board::default());
+    let mut positions = vec![bs.clone()];
+    while positions.len() < n {
+        let mut moves = Vec::new();
+        bs.board().generate_moves(|m| {
+            moves.extend(m);
+            false
+        });
+        bs.play(moves[positions.len() % moves.len()]);
+        positions.push(bs.clone());
+    }
+    positions
+}
+
+/// X1: the executor (reused buffers, one bulk copy per output) hands every request exactly the
+/// outputs of its own position, across several batches through the same buffers and a partial last
+/// batch. Compared with evaluating each position on its own through `eval_state`.
+#[test]
+fn x1_executor_returns_each_request_its_own_outputs() {
+    use crate::decoder::{board_input, eval_state};
+    use crate::executor::executor_main;
+    use crate::mcts_trainer::Net;
+
+    // a TorchScript network without weights: its policy output repeats the input and its value
+    // output is made of partial sums of it, so every position has its own answer
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/echo_net.ts");
+
+    let positions = positions_along_a_game(10);
+    let net = Net::new(path);
+    let expected: Vec<(Vec<f32>, Vec<f32>)> = positions
+        .iter()
+        .map(|p| {
+            let (value, policy) = eval_state(convert_board(p), &net).unwrap();
+            (
+                Vec::try_from(value.reshape([-1])).unwrap(),
+                Vec::try_from(policy.reshape([-1])).unwrap(),
+            )
+        })
+        .collect();
+
+    let (net_send, net_recv) = flume::unbounded::<String>();
+    let (job_send, job_recv) = flume::unbounded::<Packet>();
+    // batches of at most 4, so 10 requests need at least 3
+    std::thread::spawn(move || executor_main(net_recv, job_recv, 4, None, None, 0));
+    let receivers: Vec<_> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let (tx, rx) = flume::bounded(1);
+            let packet = Packet {
+                job: board_input(p),
+                resender: tx,
+                id: format!("request-{i}"),
+            };
+            job_send.send(packet).unwrap();
+            rx
+        })
+        .collect();
+    net_send.send(path.to_string()).unwrap();
+
+    for (i, (rx, (value, policy))) in receivers.iter().zip(&expected).enumerate() {
+        let ReturnMessage::ReturnMessage(reply) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("executor did not answer");
+        let reply = reply.unwrap();
+        assert_eq!(reply.id, format!("request-{i}"));
+        for (got, want) in [(&reply.packet.0, value), (&reply.packet.1, policy)] {
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 1e-3, "request {i}: {a} != {b}");
+            }
+        }
+    }
+
+    // the executor exits the process once its channels close, so keep them open
+    std::mem::forget(net_send);
+    std::mem::forget(job_send);
+}
+
+/// X2: the policy lookup table agrees with the move list, and knows no other move.
+#[test]
+fn x2_move_lookup_matches_the_move_list() {
+    use crate::mvs::move_to_index;
+    use cozy_chess::{Piece, Square};
+
+    let promotions = [None]
+        .into_iter()
+        .chain(Piece::ALL.into_iter().map(Some))
+        .collect::<Vec<_>>();
+    let mut found = 0;
+    for from in Square::ALL {
+        for to in Square::ALL {
+            for &promotion in &promotions {
+                let mv = Move {
+                    from,
+                    to,
+                    promotion,
+                };
+                let expected = get_contents().iter().position(|m| *m == mv);
+                assert_eq!(move_to_index(mv), expected, "{mv}");
+                found += expected.is_some() as usize;
+            }
+        }
+    }
+    assert_eq!(found, 1880);
+}
+
+/// V5. The selection score equals kZero's, written out again here from its source
+/// (kz-core `zero/node.rs`, `Node::uct` and `Uct::total`, virtual loss weight 1), for every child
+/// of every node while leaves are pending: Q counts each virtual visit as a loss, U counts it as
+/// a visit, relative FPU is the parent's mean of finished visits.
+#[test]
+fn v5_selection_score_matches_kzero_while_leaves_are_pending() {
+    for fen in SEARCH_FENS {
+        let mut tree = search_k(fen, 200, StubValue::Material, StubPolicy::Marked, 8);
+        tree.settings = crate::selfplay::self_play_settings();
+        let s = tree.settings;
+        let weights = s.moves_left.unwrap();
+        for _ in 0..12 {
+            let (leaf, bs, _) = tree.select();
+            if !bs.is_terminal() {
+                tree.add_virtual_visit(leaf);
+            }
+        }
+        assert!(tree.nodes[0].virtual_visits > 4, "{fen}");
+
+        let (mut pending, mut fresh) = (0, 0);
+        for (i, parent) in tree.nodes.iter().enumerate() {
+            if parent.children.is_empty() {
+                continue;
+            }
+            let player = board_at(&tree, i).board().side_to_move();
+            let sign = if player == Color::White { 1.0 } else { -1.0 };
+            let wdl_sum = |n: &crate::mcts_trainer::Node| sign * (n.total_evaluation.wdl.w - n.total_evaluation.wdl.l);
+            let parent_visits = parent.visits as f32;
+            let parent_total = (parent.visits + parent.virtual_visits) as f32;
+            let parent_moves_left = parent.total_evaluation.moves_left / parent_visits;
+            let parent_value = wdl_sum(parent) / parent_visits;
+
+            for c in parent.children.clone() {
+                let child = &tree.nodes[c];
+                let (complete, virt) = (child.visits as f32, child.virtual_visits as f32);
+                let q = if complete + virt == 0.0 {
+                    if i == 0 { 1.0 } else { parent_value }
+                } else {
+                    (wdl_sum(child) - virt) / (complete + virt)
+                };
+                let u = child.policy * (parent_total - 1.0).sqrt() / (1.0 + complete + virt);
+                let m = if complete == 0.0 {
+                    0.0
+                } else {
+                    child.total_evaluation.moves_left / complete - (parent_moves_left - 1.0)
+                };
+                let m = m.clamp(-weights.moves_left_clip, weights.moves_left_clip);
+                let m_unit = (weights.moves_left_sharpness * m * -q).clamp(-1.0, 1.0);
+                let kzero = q + 2.0 * u + weights.moves_left_weight * m_unit;
+
+                let ours = child.puct_formula(
+                    parent.visits + parent.virtual_visits,
+                    parent_moves_left,
+                    parent.mean_q(player, s),
+                    player,
+                    s,
+                );
+                assert!(close(ours, kzero, 1e-4), "{fen} node {c}: {ours} vs {kzero}");
+                pending += (virt > 0.0) as usize;
+                fresh += (complete + virt == 0.0) as usize;
+            }
+        }
+        assert!(pending > 4 && fresh > 4, "{fen}: {pending} pending, {fresh} unvisited");
+    }
 }

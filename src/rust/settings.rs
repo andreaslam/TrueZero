@@ -43,10 +43,10 @@ pub enum FpuMode {
 
 impl FpuMode {
     /// `parent_q`: the parent's mean value from the point of view of the side to move there.
-    pub fn value(self, _parent_q: f32) -> f32 {
+    pub fn value(self, parent_q: f32) -> f32 {
         match self {
             FpuMode::Fixed(value) => value,
-            FpuMode::Relative(offset) => offset,
+            FpuMode::Relative(offset) => parent_q + offset,
         }
     }
 }

@@ -143,8 +143,7 @@ MIN_TRAINING_STEPS = 4
 STARTUP_TRAINING_STEPS = 16
 
 # ---------------------------------------------------------------
-# Training tricks. The defaults reproduce the trainer as it was before these
-# existed: constant LR 1e-3, AdamW weight decay 1e-4, raw weights sent.
+# Training tricks. Run 1 had a constant LR of 1e-3, weight decay 1e-4 and no EMA.
 # ---------------------------------------------------------------
 
 # LR = LR_PEAK, ramped linearly from LR_PEAK / LR_WARMUP_STEPS over the first
@@ -153,21 +152,25 @@ STARTUP_TRAINING_STEPS = 16
 # survives restarts with the trainer state, and a fresh optimiser (fresh
 # moments) warms up again. AlphaZero, Lc0 and KataGo all use this shape.
 LR_PEAK = 1e-3
-LR_WARMUP_STEPS = 0
-LR_DROP_STEPS = ()
-LR_DROP_FACTOR = 0.1
+#
+# A step here is BATCH_SIZE samples and each position is sampled ~0.3 times, so
+# the drops come at about 80M and 160M positions.
+LR_WARMUP_STEPS = 100
+LR_DROP_STEPS = (12_000, 24_000)
+LR_DROP_FACTOR = 0.3
 
-# AdamW's decoupled decay shrinks every weight by lr * WEIGHT_DECAY per step:
-# 1e-7 at the defaults, which does not hold the parameter norm in check.
+# AdamW's decoupled decay shrinks every weight by lr * WEIGHT_DECAY per step.
+# Run 1 used 1e-4, which did not hold the parameter norm in check (it passed 800).
 # Applied before every step, so a new value also takes effect on resume.
-WEIGHT_DECAY = 1e-4
+WEIGHT_DECAY = 1e-2
 
 # Per-step decay of an exponential moving average of the training weights
 # (BatchNorm statistics included). When set, the averaged weights are what get
 # evaluated, saved as the candidate and sent for gating and self-play;
 # training itself continues on the raw weights. None disables it.
-# ~4 optimiser steps per generation, so 0.95 averages over ~5 generations.
-EMA_DECAY = None
+# Counted in steps of BATCH_SIZE samples, ~15 per round, so 0.95 averages over
+# the last one or two rounds.
+EMA_DECAY = 0.95
 
 # Automatic training batch size. BATCH_SIZE stays the reference batch: the one
 # LR_PEAK, LR_*_STEPS, MIN_TRAINING_STEPS, STARTUP_TRAINING_STEPS and
@@ -181,13 +184,13 @@ EMA_DECAY = None
 AUTO_BATCH_SIZE = True
 AUTO_BATCH_MAX = 16384
 AUTO_BATCH_MEMORY_FRACTION = 0.3
-MIN_BATCHES_PER_ROUND = 2
+MIN_BATCHES_PER_ROUND = 4
 
 # Train a round only once this many new positions have arrived since the last
 # round, so small self-play files (cheap to lose on a disconnect) can still
 # make large, infrequent rounds. A round's sample budget and its recent-data
 # batches cover every file since the last round. 0 trains on every file.
-MIN_POSITIONS_PER_ROUND = 0
+MIN_POSITIONS_PER_ROUND = 100_000
 
 assert BATCH_SIZE > 0 and (BATCH_SIZE & (BATCH_SIZE - 1)) == 0
 
@@ -198,7 +201,7 @@ TRAINING_LOG_PATH = data_path("hidden/traininglog.txt")
 LOG_NPZ_PATH = data_path("log.npz")
 
 # Architecture of tz_0, created when nets/ holds no tz_N.pt (a new run).
-NEW_NET_RES_BLOCKS = 10
+NEW_NET_RES_BLOCKS = 16
 NEW_NET_HIDDEN = 128
 # A new RUN_NAME starts a new run: the first start moves the previous run's nets/, hidden/ and
 # log.npz to runs/before_<RUN_NAME>/. Later starts continue the run.
@@ -220,15 +223,88 @@ LAST_SENT_NET_CHECKSUM = None
 
 
 def start_run():
-    raise NotImplementedError
+    """Move the previous run aside on the first start of RUN_NAME.
+
+    hidden/ holds the marker and the list of replay files, so it moves last: if a
+    move fails, the next start carries on with what is left. Game files stay in
+    python_client_games/, where the old datafile.txt points; the new run starts
+    an empty list, so it does not train on them.
+    """
+    if os.path.exists(RUN_MARKER_PATH):
+        with open(RUN_MARKER_PATH, "r") as f:
+            if f.read().strip() == RUN_NAME:
+                return
+
+    archive = data_path(f"runs/before_{RUN_NAME}")
+    for name in ("nets", "log.npz", "hidden"):
+        src, dst = data_path(name), os.path.join(archive, name)
+        if not os.path.exists(src) or (os.path.isdir(src) and not os.listdir(src)):
+            continue
+        if os.path.exists(dst):
+            raise SystemExit(
+                f"[Run] {RUN_NAME} is new, but {dst} already exists. Move it away "
+                "and start again; nothing has been overwritten."
+            )
+        os.makedirs(archive, exist_ok=True)
+        try:
+            os.replace(src, dst)
+        except OSError as e:
+            raise SystemExit(
+                f"[Run] could not move {src} to {dst}: {e!r}. Close every other "
+                "TrueZero program (and any window open in that folder), then start "
+                "again."
+            )
+        print(f"[Run] moved {src} to {dst}")
+
+    os.makedirs(os.path.dirname(RUN_MARKER_PATH), exist_ok=True)
+    with open(RUN_MARKER_PATH, "w") as f:
+        f.write(RUN_NAME + "\n")
+    print(f"[Run] starting new run {RUN_NAME}")
 
 
 def thin_accepted_nets(promoted, gen, path):
-    raise NotImplementedError
+    """Record accepted net `gen` and delete the one that is no longer worth keeping.
+
+    `promoted` lists the nets accepted since this start, so a net that was already
+    there is never deleted.
+    """
+    promoted.append((gen, path))
+    if len(promoted) <= KEEP_LAST_NETS:
+        return
+    old_gen, old_path = promoted.pop(0)
+    if old_gen % KEEP_EVERY_NETS != 0:
+        try:
+            delete_file_if_exists(old_path)
+        except OSError as e:
+            print(f"[Warning] could not delete {old_path}: {e!r}")
 
 
 def free_replay_space(loopbuf):
-    raise NotImplementedError
+    """Delete this run's oldest replay files while the disk is nearly full.
+
+    Only files listed in datafile.txt that have left the training window.
+    """
+
+    def space_is_low():
+        return shutil.disk_usage(data_path(".")).free < MIN_FREE_DISK_GB * 10**9
+
+    if not space_is_low():
+        return
+
+    window = {os.path.splitext(str(f.info.bin_path))[0] for f in loopbuf.files}
+    with open(DATAFILE_PATH, "r") as f:
+        listed = [line.strip() for line in f if line.strip()]
+
+    for base in listed:
+        if base in window or not os.path.exists(base + ".bin"):
+            continue
+        for ext in (".json", ".off", ".bin"):
+            delete_file_if_exists(base + ext)
+        print(f"[Disk] deleted {base}: outside the training window, disk nearly full")
+        if not space_is_low():
+            return
+
+    print(f"[Warning] less than {MIN_FREE_DISK_GB} GB free and nothing left to delete.")
 
 
 def create_optimizer(model):
@@ -593,7 +669,10 @@ def main():
 
     print(f"Using: {device}")
 
+    start_run()
+
     data_dir("nets")
+    data_dir("hidden")
     data_dir("games")
 
     training_nets = check_net_exists(
@@ -620,6 +699,7 @@ def main():
 
     pending_candidate_path = None
     pending_candidate_gen = None
+    promoted_nets = []
 
     print(f"starting generation: {starting_gen}")
 
@@ -637,7 +717,7 @@ def main():
     loopbuf = LoopBuffer(
         game,
         target_positions=BUFFER_SIZE,
-        test_fraction=0.2,
+        test_fraction=0.1,
     )
 
     train_settings = TrainSettings(
@@ -775,6 +855,9 @@ def main():
                     )
 
                     print(f"[Training] Candidate accepted: {accepted_model_path}")
+                    thin_accepted_nets(
+                        promoted_nets, accepted_gen, accepted_model_path
+                    )
 
                     pending_candidate_path = None
                     pending_candidate_gen = None
@@ -790,7 +873,12 @@ def main():
                         f"{accepted_model_path}, training continues"
                     )
 
-                    delete_file_if_exists(pending_candidate_path)
+                    try:
+                        delete_file_if_exists(pending_candidate_path)
+                    except OSError as e:
+                        print(
+                            f"[Warning] could not delete {pending_candidate_path}: {e!r}"
+                        )
 
                     pending_candidate_path = None
                     pending_candidate_gen = None
@@ -1043,6 +1131,11 @@ def extract_incoming_data_given_bytes(
         log,
         data,
     )
+
+    try:
+        free_replay_space(loopbuf)
+    except OSError as e:
+        print(f"[Warning] could not free disk space: {e!r}")
 
     print(
         "[loaded files] buffer size:",
@@ -1323,17 +1416,31 @@ def save_candidate_net(
 
     model.eval()
 
+    # Serialised in memory first, so a drive error is an OSError the caller can
+    # retry; torch.jit.save to a path raises RuntimeError instead.
     with torch.no_grad():
-        torch.jit.save(
-            model,
-            model_path,
-        )
+        net_data = serialise_net(model)
+
+    with open(model_path, "wb") as f:
+        f.write(net_data)
 
     if not os.path.exists(DATAFILE_PATH):
         with open(DATAFILE_PATH, "w"):
             pass
 
     return model_path
+
+
+def retry_io(action, operation, attempts=30):
+    """Repeat a file operation while it fails: the data folder may be on a network drive."""
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except OSError as e:
+            if attempt == attempts - 1:
+                raise
+            print(f"[Warning] I/O error {action}: {e!r}; trying again")
+            time.sleep(1.0)
 
 
 def promote_candidate_net(
@@ -1343,16 +1450,19 @@ def promote_candidate_net(
     accepted_path = data_path(f"nets/tz_{accepted_gen}.pt")
 
     if os.path.abspath(candidate_path) != os.path.abspath(accepted_path):
-        os.replace(
-            candidate_path,
-            accepted_path,
+        retry_io(
+            "promoting a net", lambda: os.replace(candidate_path, accepted_path)
         )
 
-    with open(
-        TRAINING_LOG_PATH,
-        "a",
-    ) as f:
-        f.write(accepted_path + "\n")
+    # check_net_exists rebuilds this list from nets/ on every start
+    try:
+        with open(
+            TRAINING_LOG_PATH,
+            "a",
+        ) as f:
+            f.write(accepted_path + "\n")
+    except OSError as e:
+        print(f"[Warning] could not update {TRAINING_LOG_PATH}: {e!r}")
 
     return accepted_path
 

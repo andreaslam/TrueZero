@@ -22,21 +22,21 @@ use tokio::sync::watch;
 
 /// Executors sharing the GPU in self-play (`main`): one prepares and unpacks a batch while the
 /// other's batch is being evaluated.
-pub const NUM_EXECUTORS: usize = 1;
+pub const NUM_EXECUTORS: usize = 2;
 
 /// Games sample moves in proportion to visits for this many plies, then play the most visited.
-pub const TEMPERATURE_CUTOFF_PLIES: usize = 60;
+pub const TEMPERATURE_CUTOFF_PLIES: usize = 30;
 
 /// Games still undecided after this many plies are stopped and stored as a draw by move limit
 /// (`hit_move_limit`, as kZero does).
-pub const MAX_GAME_PLIES: usize = usize::MAX;
+pub const MAX_GAME_PLIES: usize = 400;
 
 /// Search settings for generating training games.
 pub fn self_play_settings() -> SearchSettings {
     SearchSettings {
         fpu: FPUSettings {
             root_fpu: FpuMode::Fixed(1.0),
-            children_fpu: FpuMode::Fixed(0.5),
+            children_fpu: FpuMode::Relative(0.0),
         },
         wdl: EvalMode::Wdl,
         moves_left: Some(MovesLeftSettings {
@@ -48,13 +48,15 @@ pub fn self_play_settings() -> SearchSettings {
             root_c_puct: 2.0,
             children_c_puct: 2.0,
         },
-        max_nodes: Some(1600),
+        max_nodes: Some(800),
         alpha: 0.3,
         eps: 0.25,
         search_type: TypeRequest::TrainerSearch(None),
+        // exponents: the search uses p^pst. Below 1 flattens the policy, above 1 sharpens it.
+        // kZero: root p^(1/1.4), children unchanged.
         pst: PSTSettings {
-            root_pst: 1.5,
-            children_pst: 1.5,
+            root_pst: 0.71,
+            children_pst: 1.0,
         },
         batch_size: VIRTUAL_LEAVES,
     }
@@ -100,7 +102,7 @@ impl DataGen {
             .name()
             .unwrap_or("unnamed")
             .to_owned();
-        while bs.status() == GameStatus::Ongoing {
+        while bs.status() == GameStatus::Ongoing && positions.len() < MAX_GAME_PLIES {
             wait_until_resumed(&mut pause_receiver).await;
 
             let (stop_receiver, stop_task) = match pause_receiver.as_ref() {

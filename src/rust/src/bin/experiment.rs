@@ -14,7 +14,6 @@ use std::{
     thread as std_thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tch::{Device, Kind, Tensor};
 
 use tzrust::{
     data_path, data_path_str,
@@ -214,11 +213,11 @@ fn run_test(
             .name(format!("generator-{}", id))
             .spawn(move || {
                 //
-                // Match production convert_board():
+                // Match production board_input():
                 //
-                // [1, 1344] CPU tensor.
+                // 1344 floats.
                 //
-                let input = Tensor::zeros([1, 1344], (Kind::Float, Device::Cpu));
+                let input = vec![0.0_f32; 1344];
 
                 //
                 // Maintain exactly `in_flight` requests.
@@ -256,7 +255,7 @@ fn run_test(
 
                     sender
                         .send(Packet {
-                            job: input.shallow_clone(),
+                            job: input.clone(),
                             resender: tx,
                             id: id.to_string(),
                         })
@@ -291,7 +290,7 @@ fn run_test(
 
                     sender
                         .send(Packet {
-                            job: input.shallow_clone(),
+                            job: input.clone(),
                             resender: tx,
                             id: id.to_string(),
                         })

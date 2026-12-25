@@ -3,11 +3,11 @@ use crate::{
     cache::CacheEntryKey,
     dataformat::{ZeroEvaluationAbs, ZeroValuesPov},
     mcts_trainer::{Net, Node, Tree, Wdl},
-    mvs::get_contents,
+    mvs::{get_contents, move_to_index},
 };
 use cozy_chess::{Color, File, Move, Piece, Square};
 use lru::LruCache;
-use tch::{Device, IValue, Kind, Tensor};
+use tch::{Device, IValue, Tensor};
 
 /// Number of rows to run on MPS for a batch of `n` positions: the next power of two up to
 /// 128, then the next multiple of 128.
@@ -33,22 +33,15 @@ fn pad_batch_for_mps(b: Tensor) -> Tensor {
     Tensor::cat(&[b, zeros], 0)
 }
 
-pub fn eval_state(board: Tensor, net: &Net) -> anyhow::Result<(Tensor, Tensor)> {
+/// Runs the network on `board` (`[n, 21, 8, 8]`) and leaves its two outputs on the device, so the
+/// caller can copy them into buffers it reuses.
+pub fn eval_state_on_device(board: Tensor, net: &Net) -> anyhow::Result<(Tensor, Tensor)> {
     // miracle mps fix???
     let _no_grad = tch::no_grad_guard();
 
-    let b = board.reshape([-1, 21, 8, 8]);
-    let batch_size = b.size()[0];
-    let b = if net.device == Device::Mps {
-        pad_batch_for_mps(b)
-    } else {
-        b
-    };
-    let padded_batch_size = b.size()[0];
-    let b = b.to(net.device);
-    let board = IValue::Tensor(b);
-
-    let output = net.net.forward_is(&[board])?;
+    let output = net
+        .net
+        .forward_is(&[IValue::Tensor(board.to(net.device))])?;
 
     let output_tensor = match output {
         IValue::Tuple(b) => b,
@@ -67,10 +60,21 @@ pub fn eval_state(board: Tensor, net: &Net) -> anyhow::Result<(Tensor, Tensor)> 
         a => panic!("the output is not a Tensor {:?}", a),
     };
 
+    Ok((board_eval.shallow_clone(), policy.shallow_clone()))
+}
+
+pub fn eval_state(board: Tensor, net: &Net) -> anyhow::Result<(Tensor, Tensor)> {
+    let b = board.reshape([-1, 21, 8, 8]);
+    let batch_size = b.size()[0];
+    let b = if net.device == Device::Mps {
+        pad_batch_for_mps(b)
+    } else {
+        b
+    };
+    let padded_batch_size = b.size()[0];
+    let (board_eval, policy) = eval_state_on_device(b, net)?;
     let board_eval = board_eval.to(Device::Cpu);
     let policy = policy.to(Device::Cpu);
-
-    drop(output_tensor);
 
     if padded_batch_size == batch_size {
         return Ok((board_eval, policy));
@@ -141,16 +145,15 @@ fn canonical_move(bs: &BoardStack, mv: Move) -> Move {
 /// `ChessStdMapper::move_to_index`.
 pub fn policy_index(bs: &BoardStack, mv: Move, contents: &[Move]) -> usize {
     let canonical_mv = canonical_move(bs, mv);
-    contents
-        .iter()
-        .position(|x| x == &canonical_mv)
-        .unwrap_or_else(|| {
-            panic!(
-                "Legal canonical move {} (actual {}) is missing \
-                 from the 1880-entry policy move list",
-                canonical_mv, mv
-            )
-        })
+    let index = move_to_index(canonical_mv).unwrap_or_else(|| {
+        panic!(
+            "Legal canonical move {} (actual {}) is missing \
+             from the 1880-entry policy move list",
+            canonical_mv, mv
+        )
+    });
+    debug_assert_eq!(contents[index], canonical_mv);
+    index
 }
 
 /// The double-pushed pawn's square, only when a pawn of the side to move stands next to it.
@@ -246,9 +249,18 @@ pub fn board_data(bs: &BoardStack) -> (Vec<f32>, Vec<bool>) {
 /// Network input, identical to what the replay files store (KZero: the stored input is the
 /// network input). Channel 7 is the raw halfmove clock; TrueNet scales it internally.
 pub fn convert_board(bs: &BoardStack) -> Tensor {
+    Tensor::from_slice(&board_input(bs))
+}
+
+/// Number of floats in one position's network input (21 planes of 8x8).
+pub const INPUT_LEN: usize = 21 * 64;
+
+/// The network input for one position as plain floats, the same values as [`convert_board`].
+/// Searches send this to the executor, which packs a whole batch into one reused buffer.
+pub fn board_input(bs: &BoardStack) -> Vec<f32> {
     let (scalar_data, pieces_sqs) = board_data(bs);
 
-    let mut all_data = Vec::with_capacity(21 * 64);
+    let mut all_data = Vec::with_capacity(INPUT_LEN);
 
     for value in &scalar_data {
         for _ in 0..64 {
@@ -258,9 +270,17 @@ pub fn convert_board(bs: &BoardStack) -> Tensor {
 
     all_data.extend(pieces_sqs.iter().map(|&x| x as u8 as f32));
 
-    debug_assert_eq!(all_data.len(), 21 * 64);
+    debug_assert_eq!(all_data.len(), INPUT_LEN);
 
-    Tensor::from_slice(&all_data)
+    all_data
+}
+
+/// Numerically stable softmax over a small slice.
+pub(crate) fn softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exp: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
+    let sum: f32 = exp.iter().sum();
+    exp.into_iter().map(|e| e / sum).collect()
 }
 
 // map actual legal moves to their canonical policy indices
@@ -289,7 +309,7 @@ pub fn extract_policy(bs: &BoardStack, contents: &'static [Move]) -> (Vec<Move>,
 // decode the network output and update the tree and cache
 
 pub fn process_board_output(
-    output: (&Tensor, &Tensor),
+    output: (&[f32], &[f32]),
     selected_node_idx: &usize,
     tree: &mut Tree,
     bs: &BoardStack,
@@ -297,14 +317,9 @@ pub fn process_board_output(
 ) -> Vec<usize> {
     let contents = get_contents();
 
-    let (board_eval, policy) = output;
+    let (board_evals, policy_values) = output;
 
     // decode the value head
-
-    let board_eval = board_eval.squeeze();
-
-    let board_evals: Vec<f32> =
-        Vec::try_from(board_eval).expect("Failed to convert board evaluation tensor");
 
     assert!(
         board_evals.len() >= 5,
@@ -314,11 +329,7 @@ pub fn process_board_output(
 
     let value = board_evals[0].tanh();
 
-    let wdl_logits = Tensor::from_slice(&board_evals[1..4]);
-
-    let wdl_tensor = Tensor::softmax(&wdl_logits, 0, Kind::Float);
-
-    let wdl_values: Vec<f32> = Vec::try_from(wdl_tensor).expect("Failed to convert WDL tensor");
+    let wdl_values = softmax(&board_evals[1..4]);
 
     let wdl = Wdl {
         w: wdl_values[0],
@@ -329,10 +340,6 @@ pub fn process_board_output(
     let moves_left = board_evals[4];
 
     // decode the policy head
-
-    let policy = policy.squeeze();
-
-    let policy_values: Vec<f32> = Vec::try_from(policy).expect("Failed to convert policy tensor");
 
     assert_eq!(
         policy_values.len(),
@@ -354,12 +361,7 @@ pub fn process_board_output(
 
     let pol_logits: Vec<f32> = idx_li.iter().map(|&idx| policy_values[idx]).collect();
 
-    let logits = Tensor::from_slice(&pol_logits);
-
-    let probabilities = Tensor::softmax(&logits, 0, Kind::Float);
-
-    let pol_list: Vec<f32> =
-        Vec::try_from(probabilities).expect("Failed to convert policy probabilities");
+    let pol_list = softmax(&pol_logits);
 
     assert_eq!(
         pol_list.len(),
@@ -420,7 +422,7 @@ pub fn process_board_output(
 mod mps_padding_tests {
     use super::*;
     use std::collections::BTreeSet;
-    use tch::{utils::has_mps, CModule};
+    use tch::{utils::has_mps, CModule, Kind};
 
     const MAX_BATCH: i64 = 2048;
 

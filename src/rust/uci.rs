@@ -627,6 +627,7 @@ mod tests {
 
     #[test]
     fn threads_option_is_clamped_and_ignores_garbage() {
+        assert!(DEFAULT_THREADS > 1, "virtual loss must be on unless asked otherwise");
         assert_eq!(parse_threads("16", 1), 16);
         assert_eq!(parse_threads("0", 4), 1);
         assert_eq!(parse_threads("100000", 4), MAX_THREADS);

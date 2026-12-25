@@ -20,9 +20,9 @@ use tzrust::{
     debug_print,
     executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
     fileformat::BinaryOutput,
+    mcts_trainer::VIRTUAL_LEAVES,
     message_types::{DataFileType, Entity, MessageServer, MessageType, Statistics},
     selfplay::{self_play_settings, CollectorMessage, DataGen, NUM_EXECUTORS},
-    utils::directory_exists,
 };
 
 fn net_checksum(data: &[u8]) -> String {
@@ -102,7 +102,10 @@ fn main() {
 
     let num_executors = NUM_EXECUTORS;
     let batch_size = 2048;
-    let num_generators = num_executors * batch_size * 2;
+    // Games played at once. Each has up to VIRTUAL_LEAVES positions waiting for the network, enough
+    // to keep every executor's batch full with a second one queued. More games would only take
+    // more memory and finish later.
+    let num_generators = 2048;
 
     let (game_sender, game_receiver) = flume::bounded::<CollectorMessage>(num_generators);
     thread::scope(|s| {
@@ -134,7 +137,8 @@ fn main() {
             .unwrap();
 
         // selfplay threads
-        let (tensor_exe_send, tensor_exe_recv) = flume::bounded::<Packet>(num_generators); // mcts to executor
+        let (tensor_exe_send, tensor_exe_recv) =
+            flume::bounded::<Packet>(num_generators * VIRTUAL_LEAVES); // mcts to executor
 
         for (exec_id, communicate_exe_recv) in vec_communicate_exe_recv.into_iter().enumerate() {
             let eval_per_sec_sender = game_sender.clone();
@@ -215,14 +219,31 @@ async fn generator_main(
     }
 }
 
+/// Runs a file operation again for up to a minute if it fails: the data folder may be on a network
+/// drive, where a short outage must not end a run nobody is watching.
+fn retry_io<T>(action: &str, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..60 {
+        match operation() {
+            Err(e) => {
+                eprintln!("[Warning] I/O error {action}: {e}; trying again");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            done => return done,
+        }
+    }
+    operation()
+}
+
 fn new_game_file(id: usize) -> (String, BinaryOutput) {
     let file_save_time_num = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("Time went backwards")
         .as_nanos();
     let path = data_path_str(&format!("games/gen_{}_games_{}", id, file_save_time_num));
-    let bin_output = BinaryOutput::new(path.clone(), "chess")
-        .unwrap_or_else(|e| panic!("could not create game file {path}: {e}"));
+    let bin_output = retry_io("creating a game file", || {
+        BinaryOutput::new(path.clone(), "chess")
+    })
+    .unwrap_or_else(|e| panic!("could not create game file {path}: {e}"));
     (path, bin_output)
 }
 
@@ -293,12 +314,21 @@ fn collector_main(
                         discard_game_file(&old_path, "finishing", &e, games);
                         continue;
                     }
-                    let mut file_data: Vec<Vec<u8>> = Vec::new(); // Clear file_data vector
-                    for file in files {
-                        let file_path = format!("{}{}", path, file);
-                        let data = serialise_file_to_bytes(&file_path).unwrap();
-                        file_data.push(data);
-                    }
+                    let read = retry_io("reading a finished game file", || {
+                        files
+                            .iter()
+                            .map(|file| serialise_file_to_bytes(&format!("{path}{file}")))
+                            .collect::<io::Result<Vec<_>>>()
+                    });
+                    let file_data = match read {
+                        Ok(file_data) => file_data,
+                        Err(e) => {
+                            let (old_path, games) = (path.clone(), bin_output.game_count());
+                            (path, bin_output) = new_game_file(id);
+                            discard_game_file(&old_path, "reading", &e, games);
+                            continue;
+                        }
+                    };
 
                     let (bin_file, off_file, metadata) = (
                         file_data[0].clone(),
@@ -319,7 +349,9 @@ fn collector_main(
                     server_handle.write_all(serialised.as_bytes()).unwrap();
                     for file in files {
                         let file_path = format!("{}{}", path, file);
-                        fs::remove_file(&file_path).expect("failed to delete sent game data file");
+                        if let Err(e) = fs::remove_file(&file_path) {
+                            eprintln!("[Warning] could not delete sent file {file_path}: {e}");
+                        }
                     }
 
                     (path, bin_output) = new_game_file(id);
@@ -387,9 +419,6 @@ fn commander_main(
     let mut net_save_timestamp = net_save_time_duration.as_nanos();
     let mut curr_net_checksum: Option<String> = None;
     loop {
-        if !directory_exists(&data_path_str("nets")) {
-            fs::create_dir(data_path("nets")).unwrap();
-        }
         let mut recv_msg = String::new();
         if let Err(_) = reader.read_line(&mut recv_msg) {
             return;
@@ -427,12 +456,17 @@ fn commander_main(
                         continue;
                     }
                     println!("[Datagen] new net data {}", checksum);
-                    net_path = data_path_str(&format!(
-                        "nets/{}{}_{}_{}.pt",
-                        TEMP_NETWORK_PREFIX, generator_id, net_path_counter, net_save_timestamp
-                    ));
-                    let mut file = File::create(net_path.clone()).expect("Unable to create file");
-                    file.write_all(&data).expect("Unable to write data");
+                    // in the system's temporary folder, not the data folder, which may be on a
+                    // network drive: the executors load this file straight away and it is deleted
+                    net_path = env::temp_dir()
+                        .join(format!(
+                            "{}{}_{}_{}.pt",
+                            TEMP_NETWORK_PREFIX, generator_id, net_path_counter, net_save_timestamp
+                        ))
+                        .to_string_lossy()
+                        .into_owned();
+                    fs::write(&net_path, &data)
+                        .unwrap_or_else(|e| panic!("could not write {net_path}: {e}"));
                     net_timestamp = SystemTime::now();
                     let net_save_time_duration = net_timestamp
                         .duration_since(UNIX_EPOCH)
@@ -499,7 +533,9 @@ fn commander_main(
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with(TEMP_NETWORK_PREFIX))
             {
-                fs::remove_file(&net_path).expect("failed to delete loaded temporary network");
+                if let Err(e) = fs::remove_file(&net_path) {
+                    eprintln!("[Warning] could not delete {net_path}: {e}");
+                }
             }
 
             curr_net = net_path.clone();
