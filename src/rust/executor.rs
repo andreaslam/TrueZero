@@ -11,6 +11,7 @@ use crossbeam::thread;
 use flume::{Receiver, RecvError, Selector, Sender};
 
 use std::{
+    cell::Cell,
     cmp::min,
     collections::VecDeque,
     process,
@@ -232,11 +233,35 @@ fn output_difference(a: (&[f32], &[f32]), b: (&[f32], &[f32]), rows: usize) -> O
     Some(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max))
 }
 
+thread_local! {
+    /// Whether autocast is on in this thread; libtorch keeps this setting per thread too.
+    static AUTOCAST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Turns half precision (autocast) on or off for this thread, calling libtorch only when that is a
+/// change: every call prints deprecation warnings, so `tch::autocast` around each batch floods the
+/// terminal. Returns whether it called libtorch.
+fn set_autocast(on: bool) -> bool {
+    if AUTOCAST.get() == on {
+        return false;
+    }
+    // Safety: plain calls that set a flag and empty libtorch's cache of converted weights.
+    unsafe {
+        torch_sys::at_autocast_set_enabled(on as i32);
+        torch_sys::at_autocast_clear_cache();
+    }
+    AUTOCAST.set(on);
+    true
+}
+
 /// Evaluates a batch, in half precision (autocast) if asked. Only CUDA networks run in half
 /// precision; every other device goes through `eval_state`.
 fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
     match net.device {
-        Device::Cuda(_) => tch::autocast(half, || eval_state_on_device(input, net)),
+        Device::Cuda(_) => {
+            set_autocast(half);
+            eval_state_on_device(input, net)
+        }
         _ => eval_state(input, net),
     }
 }
@@ -549,7 +574,7 @@ pub fn executor_static(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_batch, collect_rest, output_difference};
+    use super::{collect_batch, collect_rest, output_difference, set_autocast};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -649,6 +674,19 @@ mod tests {
         }
         let batch = collect_rest(&recv, 0, 2048, Instant::now() + super::MAX_COLLECT_TIME);
         assert_eq!(batch.len(), 2048);
+    }
+
+    #[test]
+    fn autocast_is_only_touched_when_it_changes() {
+        let enabled = || unsafe { torch_sys::at_autocast_is_enabled() != 0 };
+        // a new network: full precision, then half precision, then the same for every batch
+        let calls = [false, true, true, true, false, true, true].map(|on| {
+            let called = set_autocast(on);
+            assert_eq!(enabled(), on);
+            called
+        });
+        assert_eq!(calls, [false, true, false, false, true, true, false]);
+        set_autocast(false);
     }
 
     #[test]
