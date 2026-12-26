@@ -672,6 +672,11 @@ def main():
         device = "cpu"
 
     print(f"Using: {device}")
+    if device == "cpu":
+        print(
+            f"WARNING: torch {torch.__version__} sees no GPU, so training runs on the CPU "
+            "and will be very slow. A version ending in +cpu cannot use a GPU at all."
+        )
 
     start_run()
 

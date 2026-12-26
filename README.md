@@ -65,6 +65,8 @@ uv sync
 
 This creates `.venv/` with Python 3.12 (from `.python-version`) and every default dependency group: `torch`, `gui` (training plots, GUI), `viz` (visualisation, TensorBoard) and `tools`. Run scripts with `uv run`, e.g. `uv run python client.py`, or activate `.venv` first. To install only the libtorch version the Rust `tch` crate is built against (what the Docker image uses), run `uv sync --no-default-groups --group tch`.
 
+On Windows, `uv sync` installs the CUDA builds of torch from PyTorch's own index, because the ones on PyPI are CPU-only. `client.py` prints `Using: cuda` when training is on the GPU.
+
 ## Setting environment variables
 
 Set the following environment variables to configure `tch-rs` before running anything (or `source script.sh`).

@@ -62,6 +62,27 @@ required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
+# PyPI's Windows wheels of torch are CPU-only, so Windows takes the CUDA builds from PyTorch's own
+# index. Linux wheels on PyPI already have CUDA.
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu126", group = "torch", marker = "sys_platform == 'win32'" },
+    { index = "pytorch-cu121", group = "tch", marker = "sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cu126", group = "torch", marker = "sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
+
 [tool.maturin]
 manifest-path = "src/rust/Cargo.toml"
 features = ["python", "pyo3/extension-module"]
