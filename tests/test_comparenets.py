@@ -16,6 +16,7 @@ import torch
 
 import comparenets
 import network
+from lib.data.group import split_index
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "kzero", "kzero_chess")
 
@@ -90,7 +91,7 @@ class DataTests(CompareCase):
     def keys(self, group, indices):
         out = set()
         for i in indices:
-            outer, inner = comparenets.split_index(int(i), group._cum_len_position)
+            outer, inner = split_index(int(i), group._cum_len_position)
             position = group._sim_views[outer].positions[inner]
             out.add((outer, position.file_pi, position.simulation.index))
         return out
