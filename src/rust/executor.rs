@@ -137,7 +137,7 @@ fn handle_requests(
 /// Host-side buffers reused for every batch, so evaluating a batch allocates no large host memory
 /// (Lc0's CUDA backend does the same). On CUDA they are pinned, so copies to and from the GPU go
 /// straight to and from them.
-struct BatchBuffers {
+pub struct BatchBuffers {
     capacity: usize,
     /// `[capacity, INPUT_LEN]`
     input: Tensor,
@@ -148,7 +148,7 @@ struct BatchBuffers {
 }
 
 impl BatchBuffers {
-    fn new(capacity: usize, device: Device) -> Self {
+    pub fn new(capacity: usize, device: Device) -> Self {
         BatchBuffers {
             capacity,
             input: Self::host_buffer(capacity, INPUT_LEN, device),
@@ -166,7 +166,7 @@ impl BatchBuffers {
     }
 
     /// Copies the inputs into the start of the input buffer and returns a view of the filled rows.
-    fn fill_input(&mut self, inputs: &[Vec<f32>]) -> Tensor {
+    pub fn fill_input(&mut self, inputs: &[Vec<f32>]) -> Tensor {
         assert!(inputs.len() <= self.capacity, "batch larger than buffers");
         // Safety: `input` is a contiguous f32 CPU buffer owned by this struct, and the views
         // handed out for the previous batch are gone (the network has finished with them).
@@ -183,7 +183,7 @@ impl BatchBuffers {
 
     /// Copies the network outputs for `n` positions into the output buffers and returns them as
     /// flat row-major slices.
-    fn read_outputs(&mut self, value: &Tensor, policy: &Tensor, n: usize) -> (&[f32], &[f32]) {
+    pub fn read_outputs(&mut self, value: &Tensor, policy: &Tensor, n: usize) -> (&[f32], &[f32]) {
         let value = value.reshape([n as i64, -1]);
         let policy = policy.reshape([n as i64, -1]);
         let (vw, pw) = (value.size()[1], policy.size()[1]);
@@ -256,7 +256,7 @@ fn set_autocast(on: bool) -> bool {
 
 /// Evaluates a batch, in half precision (autocast) if asked. Only CUDA networks run in half
 /// precision; every other device goes through `eval_state`.
-fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
+pub fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
     match net.device {
         Device::Cuda(_) => {
             set_autocast(half);
@@ -268,7 +268,7 @@ fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Ten
 
 /// Whether to run `net` in half precision: on CUDA, if it gives the same answers as full precision
 /// on `inputs`, a real batch. Decided again for every network, since a later one may overflow.
-fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[Vec<f32>]) -> bool {
+pub fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[Vec<f32>]) -> bool {
     if !matches!(net.device, Device::Cuda(_)) {
         return false;
     }
