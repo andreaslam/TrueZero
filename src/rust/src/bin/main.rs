@@ -11,18 +11,20 @@ use std::{
     num::NonZeroUsize,
     panic,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tzrust::{
     cache::CacheEntryKey,
     data_path, data_path_str,
-    dataformat::ZeroEvaluationAbs,
+    dataformat::{Position, ZeroEvaluationAbs},
     debug_print,
     executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
     fileformat::BinaryOutput,
     mcts_trainer::VIRTUAL_LEAVES,
     message_types::{DataFileType, Entity, MessageServer, MessageType, Statistics},
     selfplay::{self_play_settings, CollectorMessage, DataGen, NUM_EXECUTORS},
+    unfinished::UnfinishedGames,
 };
 
 /// Every evaluation allocates a few kilobytes on a game thread and frees them on an executor thread,
@@ -51,6 +53,44 @@ fn net_file_checksum(file_path: &str) -> io::Result<String> {
 /// Training server address.
 const SERVER_HOST: &str = "127.0.0.1";
 const SERVER_PORT: u16 = 38475;
+
+/// Games in progress are saved this often, and on Ctrl+C, and carried on at the next start. In
+/// hidden/, which the trainer moves aside when a new run starts.
+const UNFINISHED_GAMES_FILE: &str = "hidden/unfinished_games.bin";
+const SAVE_GAMES_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Saves the games in progress every `SAVE_GAMES_EVERY`, and on Ctrl+C before ending the program.
+fn save_games_main(games: &UnfinishedGames) {
+    let save = || match games.save() {
+        Ok(count) => Some(count),
+        Err(e) => {
+            eprintln!("[Warning] could not save the unfinished games: {e}");
+            None
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("could not start the thread that saves games");
+    runtime.block_on(async {
+        // one future for the whole run, so Ctrl+C is not missed while saving
+        let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
+        loop {
+            tokio::select! {
+                stopped = &mut stop => {
+                    stopped.expect("could not listen for Ctrl+C");
+                    if let Some(count) = save() {
+                        println!("Saved {count} unfinished games; they carry on at the next start.");
+                    }
+                    std::process::exit(0);
+                }
+                _ = tokio::time::sleep(SAVE_GAMES_EVERY) => {
+                    save();
+                }
+            }
+        }
+    });
+}
 
 fn main() {
     tch::set_num_threads(1);
@@ -165,12 +205,33 @@ fn main() {
                 .unwrap();
         }
 
-        for n in 0..num_generators {
+        let (games, saved) =
+            UnfinishedGames::open(&data_path(UNFINISHED_GAMES_FILE), num_generators);
+        let resumed = saved.iter().filter(|positions| !positions.is_empty()).count();
+        println!("Carrying on {resumed} unfinished games, {} new", num_generators - resumed);
+        let games = Arc::new(games);
+        let games_to_save = games.clone();
+        let _ = s
+            .builder()
+            .name("save-games".to_string())
+            .spawn(move |_| save_games_main(&games_to_save))
+            .unwrap();
+
+        for (n, positions) in saved.into_iter().enumerate() {
+            let games = games.clone();
             let sender_clone = game_sender.clone();
             let selfplay_master = DataGen { iterations: 1 };
             let tensor_exe_send_clone = tensor_exe_send.clone();
             let fut_generator = async move {
-                generator_main(sender_clone, selfplay_master, tensor_exe_send_clone, n).await;
+                generator_main(
+                    sender_clone,
+                    selfplay_master,
+                    tensor_exe_send_clone,
+                    n,
+                    games,
+                    positions,
+                )
+                .await;
             };
             pool.spawn_ok(fut_generator);
         }
@@ -195,6 +256,8 @@ async fn generator_main(
     datagen: DataGen,
     tensor_exe_send: Sender<Packet>,
     id: usize,
+    games: Arc<UnfinishedGames>,
+    mut positions: Vec<Position>,
 ) {
     let settings = self_play_settings();
 
@@ -207,7 +270,7 @@ async fn generator_main(
 
     loop {
         let sim = datagen
-            .play_game(
+            .resume_game(
                 &tensor_exe_send,
                 &nps_sender,
                 &settings,
@@ -215,12 +278,15 @@ async fn generator_main(
                 &mut cache,
                 None,
                 None,
+                std::mem::take(&mut positions),
+                |position| games.record(id, position),
             )
             .await;
         sender_collector
             .send_async(CollectorMessage::FinishedGame(sim))
             .await
             .unwrap();
+        games.clear(id);
     }
 }
 

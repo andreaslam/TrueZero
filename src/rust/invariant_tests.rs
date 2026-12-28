@@ -1342,3 +1342,18 @@ fn u3_an_unusable_file_means_new_games() {
     std::fs::write(&path, [&good[..], &[0]].concat()).unwrap();
     assert!(new(&path), "extra bytes");
 }
+
+/// U4. Games just read back are saved again even before they get a new move.
+#[test]
+fn u4_resumed_games_survive_another_stop() {
+    let sender = spawn_stub(StubValue::Constant, StubPolicy::Uniform);
+    let game = play_selfplay_game(STARTPOS, 2, &sender);
+    let path = unfinished_path("u4");
+    let (games, _) = UnfinishedGames::open(&path, 2);
+    games.record(1, &game.positions[0]);
+    games.save().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let (games, _) = UnfinishedGames::open(&path, 2);
+    assert_eq!(games.save().unwrap(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
