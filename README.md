@@ -174,6 +174,8 @@ This writes `dist/ucimain`. It embeds the binary, its default network and the li
 - `getdecode.rs` - used for obtaining the encoded NN inputs.
 - `getmove.rs` - used for obtaining a single tree search.
 - `getgame.rs` - used for obtaining a game.
+- `enginetest.rs` - plays two nets against each other and reports the Elo difference.
+- `folderenginetest.rs` - plays all nets in a folder against each other and ranks them by Elo: `cargo run --release --bin folderenginetest -- <folder>`. It can be stopped and restarted at any time.
 - `getinferencetime.rs` - used for benchmarking inference times and batching effectiveness through calculating the nodes/s.
 
 ## External Engine testing (UCI compliant)
