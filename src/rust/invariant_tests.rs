@@ -25,6 +25,7 @@ use crate::{
         TEMPERATURE_CUTOFF_PLIES,
     },
     settings::{CPUCTSettings, FPUSettings, FpuMode, PSTSettings, SearchSettings},
+    unfinished::{UnfinishedGames, MOVE_OFFSET},
 };
 use cozy_chess::{Board, Color, Move};
 use lru::LruCache;
@@ -1226,4 +1227,118 @@ fn v5_selection_score_matches_kzero_while_leaves_are_pending() {
         }
         assert!(pending > 4 && fresh > 4, "{fen}: {pending} pending, {fresh} unvisited");
     }
+}
+
+// ---- unfinished games ----------------------------------------------------------------------
+
+const STARTPOS: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+fn unfinished_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("tzrust-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("hidden").join("unfinished_games.bin")
+}
+
+fn text<T: std::fmt::Debug>(x: &T) -> String {
+    format!("{x:?}") // prints every field, and f32 without loss
+}
+
+/// U1. A game saved after any number of moves is read back exactly, and playing on keeps those
+/// positions and links the next one to them.
+#[test]
+fn u1_a_saved_game_is_resumed_exactly_where_it_stopped() {
+    let sender = spawn_stub(StubValue::Constant, StubPolicy::Uniform);
+    let game = play_selfplay_game(STARTPOS, 8, &sender);
+    let path = unfinished_path("u1");
+    let (games, _) = UnfinishedGames::open(&path, 3);
+    // slot 0 has no move yet, slot 2 is well into its game
+    for position in &game.positions[..45.min(game.positions.len())] {
+        games.record(2, position);
+    }
+    games.record(1, &game.positions[0]);
+    assert_eq!(games.save().unwrap(), 2);
+
+    let (_, saved) = UnfinishedGames::open(&path, 3);
+    let saved: [Vec<_>; 3] = saved.try_into().unwrap();
+    assert!(saved[0].is_empty());
+    assert_eq!(text(&saved[1]), text(&&game.positions[..1]));
+    let before = saved[2].len();
+    assert_eq!(text(&saved[2]), text(&&game.positions[..before]));
+    assert_eq!(before, 45.min(game.positions.len()));
+
+    let (nps_send, _nps_recv) = flume::unbounded::<CollectorMessage>();
+    let mut new_moves = 0;
+    let resumed = futures::executor::block_on(DataGen { iterations: 1 }.resume_game(
+        &sender,
+        &nps_send,
+        &settings(TypeRequest::TrainerSearch(None), 8),
+        0,
+        &mut new_cache(),
+        None,
+        None,
+        saved[2].clone(),
+        |_| new_moves += 1,
+    ));
+    assert_eq!(resumed.positions.len(), before + new_moves);
+    assert_eq!(text(&&resumed.positions[..before]), text(&saved[2]));
+    for pair in resumed.positions.windows(2) {
+        let mut next = pair[0].board.clone();
+        next.play(pair[0].played_mv);
+        assert_eq!(next, pair[1].board);
+    }
+    assert!(resumed.final_board.is_terminal() || resumed.positions.len() == MAX_GAME_PLIES);
+}
+
+/// U2. A finished game is gone from the next save, and with fewer generators the extra games are
+/// left out.
+#[test]
+fn u2_finished_games_are_not_saved_again() {
+    let sender = spawn_stub(StubValue::Constant, StubPolicy::Uniform);
+    let game = play_selfplay_game(STARTPOS, 2, &sender);
+    let path = unfinished_path("u2");
+    let (games, _) = UnfinishedGames::open(&path, 2);
+    games.record(0, &game.positions[0]);
+    games.record(0, &game.positions[1]);
+    games.record(1, &game.positions[0]);
+    assert_eq!(games.save().unwrap(), 2);
+    let (_, saved) = UnfinishedGames::open(&path, 1);
+    assert_eq!(saved.iter().map(Vec::len).collect::<Vec<_>>(), [2]);
+
+    games.clear(0);
+    assert_eq!(games.save().unwrap(), 1);
+    let (_, saved) = UnfinishedGames::open(&path, 2);
+    assert_eq!(saved.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1]);
+}
+
+/// U3. A missing, cut or foreign file gives new games, never a panic.
+#[test]
+fn u3_an_unusable_file_means_new_games() {
+    let sender = spawn_stub(StubValue::Constant, StubPolicy::Uniform);
+    let game = play_selfplay_game(STARTPOS, 2, &sender);
+    let path = unfinished_path("u3");
+    let new = |path: &std::path::Path| {
+        let (_, saved) = UnfinishedGames::open(path, 2);
+        saved.len() == 2 && saved.iter().all(Vec::is_empty)
+    };
+    assert!(new(&path), "missing");
+    let (games, _) = UnfinishedGames::open(&path, 2);
+    for position in &game.positions[..2] {
+        games.record(0, position);
+    }
+    games.save().unwrap();
+    assert!(!new(&path));
+    let good = std::fs::read(&path).unwrap();
+    for length in 0..good.len() {
+        std::fs::write(&path, &good[..length]).unwrap();
+        assert!(new(&path), "cut to {length} of {} bytes", good.len());
+    }
+    // the first move of game 0 becomes a1a1, which is never legal
+    let mut illegal = good.clone();
+    let at = MOVE_OFFSET;
+    illegal[at] = 0;
+    illegal[at + 1] = 0;
+    std::fs::write(&path, &illegal).unwrap();
+    assert!(new(&path), "illegal move");
+    std::fs::write(&path, [&good[..], &[0]].concat()).unwrap();
+    assert!(new(&path), "extra bytes");
 }
