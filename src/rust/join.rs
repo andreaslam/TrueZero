@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crate::message_types::{Entity, MessageServer, MessageType};
+use crate::message_types::{DataFileType, Entity, MessageServer, MessageType};
 
 pub const SERVER_PORT: u16 = 38475;
 
@@ -97,7 +97,12 @@ fn may_send(purpose: &MessageType) -> bool {
         MessageType::Initialise(Entity::RustDataGen)
             | MessageType::RequestingNet()
             | MessageType::StatisticsSend(_)
-            | MessageType::JobSendData(_)
+    ) || matches!(
+        purpose,
+        MessageType::JobSendData(files) if matches!(
+            files.as_slice(),
+            [DataFileType::BinFile(_), DataFileType::OffFile(_), DataFileType::MetaDataFile(_)]
+        )
     )
 }
 
@@ -160,7 +165,10 @@ pub fn relay_remote(mut remote: TcpStream, key: &str, server: SocketAddr) -> io:
         while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
             match serde_json::from_str::<MessageServer>(&line) {
                 Ok(message) if may_send(&message.purpose) => {
-                    if (&server).write_all(line.as_bytes()).is_err() {
+                    // written out again, without any extra fields: the trainer looks for its
+                    // commands anywhere in the text of a line
+                    let line = serde_json::to_string(&message).expect("serialisation failed");
+                    if (&server).write_all((line + "\n").as_bytes()).is_err() {
                         break;
                     }
                 }
@@ -176,7 +184,7 @@ pub fn relay_remote(mut remote: TcpStream, key: &str, server: SocketAddr) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message_types::{DataFileType, Statistics};
+    use crate::message_types::Statistics;
     use std::{net::TcpListener, time::Instant};
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
