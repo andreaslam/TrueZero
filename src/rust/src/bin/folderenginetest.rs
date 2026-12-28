@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     env,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     num::NonZeroUsize,
     panic,
     path::{Path, PathBuf},
@@ -25,12 +25,14 @@ use std::{
     thread,
     time::Instant,
 };
+use tch::{CModule, Device, IValue, Kind, Tensor};
 use tzrust::{
     boardmanager::{engine_index, BoardStack},
     data_path, data_path_str,
     executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
     mcts::get_move,
     mcts_trainer::{EvalMode, TypeRequest::NonTrainerSearch, VIRTUAL_LEAVES},
+    mvs::get_contents,
     selfplay::self_play_settings,
     settings::{
         CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings,
@@ -57,12 +59,17 @@ const MAX_ELO_GAP: f64 = 400.0;
 /// lost every game finite, and is worth less than one game otherwise.
 const PRIOR_SD: f64 = 1000.0;
 
+const INPUT_PLANES: i64 = 21;
 const EXECUTOR_BATCH_SIZE: usize = 1024;
 const POOL_THREADS: usize = 6;
 
 /// Files the programs of a run write to nets/ and delete again.
-const UNFINISHED_NET_PREFIXES: [&str; 3] =
-    [TEMP_NETWORK_PREFIX, "tz_sprt_temp_net_", "tz_candidate_"];
+const UNFINISHED_NET_PREFIXES: [&str; 4] = [
+    TEMP_NETWORK_PREFIX,
+    "tz_sprt_temp_net_",
+    "tz_candidate_",
+    "lichess_net_",
+];
 
 /// Games between nets `a` and `b`, counted from `a`'s side.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,11 +122,10 @@ fn main() {
     }
 
     let mut names = find_nets(&folder);
-    names.retain(|name| match tch::CModule::load(folder.join(name)) {
-        Ok(_) => true,
+    names.retain(|name| match check_net(&folder.join(name)) {
+        Ok(()) => true,
         Err(e) => {
-            let reason = e.to_string();
-            println!("skipping {name}: {}", reason.lines().next().unwrap_or(""));
+            println!("skipping {name}: {}", e.lines().next().unwrap_or(""));
             false
         }
     });
@@ -156,7 +162,7 @@ fn main() {
         );
         print!(
             "{}",
-            ranking_table(&names, &matchups, &fit(names.len(), &matchups))
+            ranking_table(&names, &matchups, &fit(names.len(), &matchups), num_nets)
         );
     }
 
@@ -220,14 +226,18 @@ fn main() {
             "=== round {round}, {:.1} minutes",
             start.elapsed().as_secs_f64() / 60.0
         );
-        print!("{}", ranking_table(&names, &matchups, &ratings));
-        if let Err(e) = fs::write(&ranking_path, ranking_csv(&names, &matchups, &ratings)) {
+        print!("{}", ranking_table(&names, &matchups, &ratings, num_nets));
+        if let Err(e) = fs::write(
+            &ranking_path,
+            ranking_csv(&names, &matchups, &ratings, num_nets),
+        ) {
             eprintln!("cannot write {}: {e}", ranking_path.display());
         }
-        let order = ranking(&ratings);
-        if present
+        // deleted nets play no more, so they do not count here
+        let margins = rows(&matchups, &ratings, num_nets);
+        if margins
             .iter()
-            .all(|&net| ratings.margin(order[0], net) <= TARGET_MARGIN)
+            .all(|row| row.net >= num_nets || row.margin <= TARGET_MARGIN)
         {
             println!("every net is within +/- {TARGET_MARGIN} Elo, done");
             break;
@@ -246,12 +256,39 @@ fn fail(message: &str) -> ! {
     process::exit(1);
 }
 
-fn append(path: &Path, text: &str) -> io::Result<()> {
-    OpenOptions::new()
+/// Adds whole lines to `path`, replacing a half-written last line (left by a full disk, say).
+fn append(path: &Path, lines: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(text.as_bytes())
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut saved = Vec::new();
+    file.read_to_end(&mut saved)?;
+    let whole = saved.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) as u64;
+    file.set_len(whole)?;
+    file.seek(SeekFrom::Start(whole))?;
+    file.write_all(lines.as_bytes())
+}
+
+/// Evaluates one empty board, so that a file that is not a chess net is found before any games.
+fn check_net(path: &Path) -> Result<(), String> {
+    let device = Device::cuda_if_available();
+    let net = CModule::load_on_device(path, device).map_err(|e| e.to_string())?;
+    let board = Tensor::zeros([1, INPUT_PLANES, 8, 8], (Kind::Float, device));
+    let output = tch::no_grad(|| net.forward_is(&[IValue::Tensor(board)]));
+    match output.map_err(|e| e.to_string())? {
+        IValue::Tuple(heads) => match &heads[..] {
+            [IValue::Tensor(value), IValue::Tensor(policy), ..]
+                if value.numel() >= 5 && policy.numel() == get_contents().len() =>
+            {
+                Ok(())
+            }
+            _ => Err("its outputs are not a value and a policy".to_string()),
+        },
+        _ => Err("its outputs are not a value and a policy".to_string()),
+    }
 }
 
 /// File names of the nets in `folder`, with tz_9 before tz_10.
@@ -294,7 +331,12 @@ fn parse_games(text: &str, names: &mut Vec<String>) -> Vec<Matchup> {
         .map(|(i, name)| (name.clone(), i))
         .collect();
     let mut matchups = Vec::new();
-    for line in text.lines() {
+    for line in text.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            eprintln!("ignoring the unfinished last line of the saved games: {line}");
+            break;
+        }
+        let line = line.trim_end();
         let fields: Vec<&str> = line.split(',').collect();
         let counts: Vec<u32> = fields
             .iter()
@@ -375,32 +417,30 @@ fn fit(num_nets: usize, matchups: &[Matchup]) -> Ratings {
         games - elo.iter().map(|r| r * r).sum::<f64>() / (2.0 * PRIOR_SD * PRIOR_SD)
     };
 
+    let mut prior = vec![vec![0.0; num_nets]; num_nets];
+    for (i, row) in prior.iter_mut().enumerate() {
+        row[i] = 1.0 / (PRIOR_SD * PRIOR_SD);
+    }
+
     // Newton's method; the objective is concave, so halving bad steps always reaches the maximum
     let mut elo = vec![0.0; num_nets];
-    loop {
+    let inverse = 'newton: loop {
         let mut gradient: Vec<f64> = elo.iter().map(|r| -r / (PRIOR_SD * PRIOR_SD)).collect();
-        let mut information = vec![vec![0.0; num_nets]; num_nets];
-        for (i, row) in information.iter_mut().enumerate() {
-            row[i] = 1.0 / (PRIOR_SD * PRIOR_SD);
-        }
+        let mut information = prior.clone();
         for m in matchups {
             let p = expected(&elo, m);
             let surplus = scale * (m.score() - m.games() as f64 * p);
             gradient[m.a] += surplus;
             gradient[m.b] -= surplus;
-            let weight = scale * scale * m.games() as f64 * p * (1.0 - p);
-            information[m.a][m.a] += weight;
-            information[m.b][m.b] += weight;
-            information[m.a][m.b] -= weight;
-            information[m.b][m.a] -= weight;
+            add_game_weight(&mut information, m, scale * scale * p * (1.0 - p));
         }
-        let covariance = inverse(information);
-        let step: Vec<f64> = covariance
+        let inverse = inverse(information);
+        let step: Vec<f64> = inverse
             .iter()
             .map(|row| row.iter().zip(&gradient).map(|(c, g)| c * g).sum())
             .collect();
         if step.iter().all(|s: &f64| s.abs() < 1e-6) {
-            return Ratings { elo, covariance };
+            break inverse;
         }
         let current = objective(&elo);
         let mut size = 1.0;
@@ -412,10 +452,47 @@ fn fit(num_nets: usize, matchups: &[Matchup]) -> Ratings {
             }
             size /= 2.0;
             if size < 1e-6 {
-                return Ratings { elo, covariance }; // as good as f64 gets
+                break 'newton inverse; // as good as f64 gets
             }
         }
+    };
+
+    // Draws make scores vary less than wins and losses alone would: the variance of one game is
+    // p(1-p) - d/4 for a draw rate d. Taken per pair of nets, over all their matchups.
+    let mut met: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
+    for m in matchups {
+        let (draws, games) = met.entry((m.a.min(m.b), m.a.max(m.b))).or_default();
+        *draws += m.draws;
+        *games += m.games();
     }
+    let mut score_variance = prior;
+    for m in matchups {
+        let p = expected(&elo, m);
+        let (draws, games) = met[&(m.a.min(m.b), m.a.max(m.b))];
+        // + 2: a few games are not enough to believe that every game is a draw
+        let draw_rate = (draws as f64 / (games as f64 + 2.0)).min(2.0 * p.min(1.0 - p));
+        let variance = p * (1.0 - p) - draw_rate / 4.0;
+        add_game_weight(&mut score_variance, m, scale * scale * variance);
+    }
+    let covariance = product(&product(&inverse, &score_variance), &inverse);
+    Ratings { elo, covariance }
+}
+
+/// Adds `weight` per game to the entries for the difference between the two nets of `m`.
+fn add_game_weight(matrix: &mut [Vec<f64>], m: &Matchup, weight: f64) {
+    let weight = weight * m.games() as f64;
+    matrix[m.a][m.a] += weight;
+    matrix[m.b][m.b] += weight;
+    matrix[m.a][m.b] -= weight;
+    matrix[m.b][m.a] -= weight;
+}
+
+/// Product of two square matrices, of which `b` is symmetric.
+fn product(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+    a.iter()
+        .map(|row| b.iter().map(|column| dot(row, column)).collect())
+        .collect()
 }
 
 /// Inverse of a symmetric positive definite matrix (Gauss-Jordan, which needs no pivoting then).
@@ -479,7 +556,7 @@ impl Matchup {
 
 struct Row {
     net: usize,
-    /// Elo relative to the best net, and its 95% margin (half the width of the interval).
+    /// Elo relative to the best net still in the folder, and its 95% margin (half the width of the interval).
     elo: f64,
     margin: f64,
     games: u32,
@@ -488,8 +565,8 @@ struct Row {
     clearly_above_next: Option<bool>,
 }
 
-/// Every net that has played, best first.
-fn rows(matchups: &[Matchup], ratings: &Ratings) -> Vec<Row> {
+/// Every net that has played, best first. The first `num_present` nets are still in the folder.
+fn rows(matchups: &[Matchup], ratings: &Ratings, num_present: usize) -> Vec<Row> {
     let mut games = vec![0; ratings.elo.len()];
     let mut scores = vec![0.0; ratings.elo.len()];
     for m in matchups {
@@ -502,13 +579,19 @@ fn rows(matchups: &[Matchup], ratings: &Ratings) -> Vec<Row> {
         .into_iter()
         .filter(|&net| games[net] > 0)
         .collect();
+    let best = order
+        .iter()
+        .copied()
+        .find(|&net| net < num_present)
+        .or(order.first().copied())
+        .unwrap_or(0);
     order
         .iter()
         .enumerate()
         .map(|(i, &net)| Row {
             net,
-            elo: ratings.elo[net] - ratings.elo[order[0]],
-            margin: ratings.margin(order[0], net),
+            elo: ratings.elo[net] - ratings.elo[best],
+            margin: ratings.margin(best, net),
             games: games[net],
             score: scores[net] / games[net] as f64,
             clearly_above_next: order
@@ -518,7 +601,12 @@ fn rows(matchups: &[Matchup], ratings: &Ratings) -> Vec<Row> {
         .collect()
 }
 
-fn ranking_table(names: &[String], matchups: &[Matchup], ratings: &Ratings) -> String {
+fn ranking_table(
+    names: &[String],
+    matchups: &[Matchup],
+    ratings: &Ratings,
+    num_present: usize,
+) -> String {
     let width = names
         .iter()
         .map(|name| name.chars().count())
@@ -529,7 +617,7 @@ fn ranking_table(names: &[String], matchups: &[Matchup], ratings: &Ratings) -> S
         "{:>4}  {:<width$}  {:>7}  {:>8}  {:>6}  {:>6}  clearly above next\n",
         "rank", "net", "elo", "+/- 95%", "games", "score"
     );
-    for (i, row) in rows(matchups, ratings).iter().enumerate() {
+    for (i, row) in rows(matchups, ratings, num_present).iter().enumerate() {
         let above = match row.clearly_above_next {
             Some(true) => "yes",
             Some(false) => "no",
@@ -550,9 +638,14 @@ fn ranking_table(names: &[String], matchups: &[Matchup], ratings: &Ratings) -> S
     table
 }
 
-fn ranking_csv(names: &[String], matchups: &[Matchup], ratings: &Ratings) -> String {
+fn ranking_csv(
+    names: &[String],
+    matchups: &[Matchup],
+    ratings: &Ratings,
+    num_present: usize,
+) -> String {
     let mut csv = "rank,net,elo,margin95,games,score\n".to_string();
-    for (i, row) in rows(matchups, ratings).iter().enumerate() {
+    for (i, row) in rows(matchups, ratings, num_present).iter().enumerate() {
         csv += &format!(
             "{},{},{:.1},{:.1},{},{:.4}\n",
             i + 1,
@@ -871,6 +964,7 @@ mod tests {
             "tz_temp_net_0_1.pt",
             "tz_sprt_temp_net_0_0_1.pt",
             "tz_candidate_3.pt",
+            "lichess_net_12_34.pt",
         ] {
             fs::write(folder.join(name), b"").unwrap();
         }
@@ -896,7 +990,7 @@ mod tests {
             .to_vec();
         let games = [matchup(1, 0, 750, 250, 0), matchup(2, 1, 21, 20, 0)];
         let ratings = fit(4, &games);
-        let rows = rows(&games, &ratings);
+        let rows = rows(&games, &ratings, 4);
         assert_eq!(rows.iter().map(|r| r.net).collect::<Vec<_>>(), [2, 1, 0]);
         assert_eq!((rows[0].elo, rows[0].margin), (0.0, 0.0));
         assert!(rows[1].elo < 0.0);
@@ -906,8 +1000,63 @@ mod tests {
         assert_eq!(rows[2].clearly_above_next, None);
         assert_eq!((rows[1].games, rows[2].games), (1041, 1000));
         assert!(close(rows[2].score, 0.25, 1e-9));
-        assert_eq!(ranking_table(&names, &games, &ratings).lines().count(), 4);
-        assert_eq!(ranking_csv(&names, &games, &ratings).lines().count(), 4);
+        assert_eq!(
+            ranking_table(&names, &games, &ratings, 4).lines().count(),
+            4
+        );
+        assert_eq!(ranking_csv(&names, &games, &ratings, 4).lines().count(), 4);
+    }
+
+    #[test]
+    fn draws_narrow_the_margin_as_in_enginetest() {
+        for (wins, losses, draws) in [(60, 20, 320), (300, 200, 1500), (75, 25, 0), (120, 90, 190)]
+        {
+            let margin = fit(2, &[matchup(0, 1, wins, losses, draws)]).margin(0, 1);
+            let (low, _, high) = elo_wld(wins, losses, draws);
+            let expected = (high - low) / 2.0;
+            assert!(
+                close(margin, expected, expected * 0.05),
+                "{margin} {expected}"
+            );
+        }
+        // too few games to believe a draw rate of 100%
+        assert!(fit(2, &[matchup(0, 1, 0, 0, 4)]).margin(0, 1) > 100.0);
+        // one-sided results must not look certain
+        assert!(fit(2, &[matchup(0, 1, 40, 0, 0)]).margin(0, 1) > 200.0);
+    }
+
+    #[test]
+    fn a_deleted_net_is_not_the_reference() {
+        // net 2 is gone; it was the best, over few games
+        let games = [matchup(0, 1, 2600, 2400, 0), matchup(2, 0, 25, 15, 0)];
+        let ratings = fit(3, &games);
+        let table = rows(&games, &ratings, 2);
+        assert_eq!(table.iter().map(|r| r.net).collect::<Vec<_>>(), [2, 0, 1]);
+        assert!(table[0].elo > 0.0);
+        assert_eq!((table[1].elo, table[1].margin), (0.0, 0.0));
+        assert!(table[2].margin < 12.0, "{}", table[2].margin);
+
+        // nor is a net without games: net 1 has none, and its Elo of 0 is above net 0's
+        let games = [matchup(2, 0, 30, 10, 0)];
+        let table = rows(&games, &fit(3, &games), 2);
+        assert_eq!((table[1].net, table[1].elo), (0, 0.0));
+    }
+
+    #[test]
+    fn a_half_written_line_is_dropped_and_does_not_spoil_the_next() {
+        let path = env::temp_dir().join(format!("folderenginetest_{}.csv", process::id()));
+        let _ = fs::remove_file(&path);
+        append(&path, "a.pt,b.pt,1,2,3\n").unwrap();
+        fs::write(&path, "a.pt,b.pt,1,2,3\na.pt,b.pt,5,5,3").unwrap(); // was 5,5,30
+        let mut names = Vec::new();
+        assert_eq!(
+            parse_games(&fs::read_to_string(&path).unwrap(), &mut names).len(),
+            1
+        );
+        append(&path, "a.pt,b.pt,4,5,6\n").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(text, "a.pt,b.pt,1,2,3\na.pt,b.pt,4,5,6\n");
     }
 
     /// Answers every request with the same outputs: equal policy, given win/draw/loss logits.
