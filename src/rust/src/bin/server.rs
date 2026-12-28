@@ -8,7 +8,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use tzrust::{
-    debug_print,
+    data_path, debug_print,
+    join::{load_or_create_key, public_ip, relay_remote, SERVER_PORT},
     message_types::{Entity, GateTesterResult, MessageServer, MessageType, GATING},
 };
 
@@ -357,7 +358,7 @@ fn handle_client(
                     } else {
                         println!(
                             "[Sent Identification to {}] {:?}",
-                            cloned_handle.peer_addr().unwrap(),
+                            peer_addr,
                             message_send
                         );
                     }
@@ -854,8 +855,35 @@ fn handle_client(
     }
 }
 
+/// Prints how another PC can join this server.
+fn print_join_command(key: &str) {
+    let address = match public_ip() {
+        Ok(ip) => {
+            println!("[Server] Public IP: {ip}");
+            ip.to_string()
+        }
+        Err(e) => {
+            println!("[Server] Could not find the public IP: {e}");
+            "<IP of this PC>".to_string()
+        }
+    };
+    println!(
+        "[Server] To join from another PC, run there, in src/rust:\n\n    \
+         cargo run --bin main --release -- {address} {key}\n\n\
+         [Server] That needs TCP port {SERVER_PORT} open to this PC in the router and the firewall."
+    );
+}
+
 fn main() {
-    let listener = TcpListener::bind("0.0.0.0:38475").expect("Failed to bind address");
+    let listener =
+        TcpListener::bind(("0.0.0.0", SERVER_PORT)).expect("Failed to bind address");
+
+    let join_key = Arc::new(load_or_create_key(&data_path("join_key.txt")));
+    {
+        let join_key = Arc::clone(&join_key);
+        // on its own thread: without internet access the lookup can take a while to fail
+        thread::spawn(move || print_join_command(&join_key));
+    }
 
     let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -896,12 +924,28 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // Fails if the other end has already gone, as with a port scanner.
+                let Ok(addr) = stream.peer_addr() else {
+                    continue;
+                };
+
+                if !addr.ip().is_loopback() {
+                    let join_key = Arc::clone(&join_key);
+                    thread::spawn(move || {
+                        println!("[Server] {addr} is joining");
+                        match relay_remote(stream, &join_key, ([127, 0, 0, 1], SERVER_PORT).into())
+                        {
+                            Ok(()) => println!("[Server] {addr} left"),
+                            Err(e) => println!("[Server] {addr} was not let in: {e}"),
+                        }
+                    });
+                    continue;
+                }
+
                 let cloned_clients = Arc::clone(&clients);
                 let cloned_messages = Arc::clone(&messages);
                 let cloned_stats_counters = Arc::clone(&stats_counters);
                 let cloned_start_time = Arc::clone(&start_time);
-
-                let addr = stream.peer_addr().expect("Failed to get peer address");
 
                 let cloned_net_path = Arc::clone(&net_path);
                 let cloned_net_data = Arc::clone(&net_data);

@@ -41,6 +41,7 @@ htmlcov/
 tempCodeRunnerFile.py
 
 # --- Environments & secrets ---
+/join_key.txt
 .env
 .envrc
 .venv
