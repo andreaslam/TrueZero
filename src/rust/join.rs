@@ -190,9 +190,11 @@ mod tests {
     }
 
     fn games() -> String {
-        wire(MessageType::JobSendData(vec![DataFileType::BinFile(vec![
-            1, 2, 3,
-        ])]))
+        wire(MessageType::JobSendData(vec![
+            DataFileType::BinFile(vec![1, 2, 3]),
+            DataFileType::OffFile(vec![4]),
+            DataFileType::MetaDataFile(vec![5]),
+        ]))
     }
 
     /// A relay between a fake joining PC and a fake server; returns the PC's end and the listener
@@ -325,6 +327,16 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             assert_eq!(line, expected);
         }
+    }
+
+    #[test]
+    fn a_joined_pc_cannot_hide_trainer_commands_or_send_partial_games() {
+        // the trainer looks for its commands anywhere in the text of a line, and expects three files
+        let (mut pc, server) = joined();
+        let hidden = games().replace("{\"purpose\"", "{\"x\":\"StopServer\",\"purpose\"");
+        let partial = wire(MessageType::JobSendData(vec![]));
+        pc.write_all((partial + &hidden).as_bytes()).unwrap();
+        assert_eq!(next_line(&server), games());
     }
 
     #[test]
