@@ -32,6 +32,9 @@ pub struct ExecutorPacket {
     pub job: VecDeque<Vec<f32>>,
     pub resenders: VecDeque<Sender<ReturnMessage>>,
     pub id: VecDeque<String>,
+    /// How long taking this batch from the request queue took, and how many requests it left there.
+    pub collect_time: Duration,
+    pub left_queued: usize,
 }
 
 pub struct ReturnPacket {
@@ -71,7 +74,11 @@ fn handle_new_graph(
 /// Normally the queue empties (or the batch fills) long before this; it only bounds the wait
 /// of the first request if requests kept arriving as fast as they are taken. It is checked
 /// against the clock, never slept on, so it adds no OS timer tick.
-pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(10);
+///
+/// It must leave a full self-play batch (2048) time to be taken even when each request is slow to
+/// take: at 10 ms, anything over ~5 us per request cut batches short while requests were queued.
+/// Collecting runs while the previous batch is on the GPU, so this does not hold the GPU up.
+pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(50);
 
 /// Takes the next batch of requests from `receiver` without any timed wait.
 ///
@@ -85,9 +92,18 @@ pub const MAX_COLLECT_TIME: Duration = Duration::from_millis(10);
 ///
 /// Returns `None` once every sender is dropped and nothing is left in the queue.
 pub fn collect_batch<T>(receiver: &Receiver<T>, max_batch_size: usize) -> Option<Vec<T>> {
+    collect_batch_timed(receiver, max_batch_size).map(|(batch, _)| batch)
+}
+
+/// [`collect_batch`], with the time spent taking requests after the first one arrived.
+fn collect_batch_timed<T>(
+    receiver: &Receiver<T>,
+    max_batch_size: usize,
+) -> Option<(Vec<T>, Duration)> {
     let first = receiver.recv().ok()?;
-    let deadline = Instant::now() + MAX_COLLECT_TIME;
-    Some(collect_rest(receiver, first, max_batch_size, deadline))
+    let start = Instant::now();
+    let batch = collect_rest(receiver, first, max_batch_size, start + MAX_COLLECT_TIME);
+    Some((batch, start.elapsed()))
 }
 
 /// Builds a batch from `first` plus whatever is already queued, up to `max_batch_size`,
@@ -116,11 +132,13 @@ fn handle_requests(
 ) {
     // `handler_send` holds one batch, so while the network is busy evaluating, new requests
     // queue up in `tensor_receiver` and the next batch takes all of them at once.
-    while let Some(batch) = collect_batch(&tensor_receiver, max_batch_size) {
+    while let Some((batch, collect_time)) = collect_batch_timed(&tensor_receiver, max_batch_size) {
         let mut pack = ExecutorPacket {
             job: VecDeque::with_capacity(batch.len()),
             resenders: VecDeque::with_capacity(batch.len()),
             id: VecDeque::with_capacity(batch.len()),
+            collect_time,
+            left_queued: tensor_receiver.len(),
         };
         for job in batch {
             pack.job.push_back(job.job);
@@ -297,7 +315,8 @@ pub fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[V
 }
 
 /// Where an executor's time goes, printed every `STATS_INTERVAL`: a large `waiting` share means the
-/// games cannot keep the executor fed, a large `unpack` share means the CPU side is holding it up.
+/// games cannot keep the executor fed, a large `unpack` or `free` share means the CPU side is holding
+/// it up. A small mean batch with many requests left queued means collecting is too slow.
 struct ExecutorStats {
     start: Instant,
     batches: usize,
@@ -305,6 +324,11 @@ struct ExecutorStats {
     waiting: Duration,
     network: Duration,
     unpack: Duration,
+    /// Giving the memory of the evaluated inputs back to the allocator.
+    free: Duration,
+    /// Totals over the batches; collecting happens on another thread, alongside the rest.
+    collect: Duration,
+    left_queued: usize,
 }
 
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
@@ -318,6 +342,9 @@ impl ExecutorStats {
             waiting: Duration::ZERO,
             network: Duration::ZERO,
             unpack: Duration::ZERO,
+            free: Duration::ZERO,
+            collect: Duration::ZERO,
+            left_queued: 0,
         }
     }
 
@@ -328,12 +355,15 @@ impl ExecutorStats {
         }
         let share = |t: Duration| 100.0 * t.as_secs_f64() / elapsed.as_secs_f64();
         println!(
-            "[Executor {executor_id}] {:.0} evals/s, mean batch {}, waiting {:.0}%, network {:.0}%, unpack {:.0}%",
+            "[Executor {executor_id}] {:.0} evals/s, mean batch {}, waiting {:.0}%, network {:.0}%, unpack {:.0}%, free {:.0}% | collect {:.1} ms, {} left queued",
             self.evals as f64 / elapsed.as_secs_f64(),
             self.evals / self.batches,
             share(self.waiting),
             share(self.network),
             share(self.unpack),
+            share(self.free),
+            1e3 * self.collect.as_secs_f64() / self.batches as f64,
+            self.left_queued / self.batches,
         );
         *self = Self::new();
     }
@@ -466,7 +496,12 @@ pub fn executor_main(
                     packing_time_debugger.record("packing_time", &thread_name);
                     stats.batches += 1;
                     stats.evals += batch_size;
-                    stats.unpack += unpack_start.elapsed();
+                    let free_start = Instant::now();
+                    stats.unpack += free_start - unpack_start;
+                    drop(input_vec);
+                    stats.free += free_start.elapsed();
+                    stats.collect += job.collect_time;
+                    stats.left_queued += job.left_queued;
                     if evals_per_sec_sender.is_some() {
                         stats.print_if_due(executor_id);
                     }
@@ -674,6 +709,14 @@ mod tests {
         }
         let batch = collect_rest(&recv, 0, 2048, Instant::now() + super::MAX_COLLECT_TIME);
         assert_eq!(batch.len(), 2048);
+    }
+
+    #[test]
+    fn collecting_has_time_for_a_full_batch_of_slow_requests() {
+        // 2048 is the self-play batch in main.rs. After two days of running, batches stopped at ~1000,
+        // which is what ~10 us per request would do under the old 10 ms limit
+        let per_request = super::MAX_COLLECT_TIME / 2048;
+        assert!(per_request >= Duration::from_micros(20), "{per_request:?}");
     }
 
     #[test]

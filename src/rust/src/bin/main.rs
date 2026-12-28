@@ -25,6 +25,11 @@ use tzrust::{
     selfplay::{self_play_settings, CollectorMessage, DataGen, NUM_EXECUTORS},
 };
 
+/// Every evaluation allocates a few kilobytes on a game thread and frees them on an executor thread,
+/// for days on end. mimalloc is built for that pattern and is much cheaper at it than the system one.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn net_checksum(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }

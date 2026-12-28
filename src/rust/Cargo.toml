@@ -62,3 +62,4 @@ dotenv_codegen = "0.15.0"
 futures-util = "0.3.34"
 crossterm = "0.29.0"
 num_cpus = "1.17.0"
+mimalloc = { version = "0.1.52", features = ["v2"] }
