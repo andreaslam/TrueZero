@@ -256,8 +256,27 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
 
 /// File names of the nets in `folder`, with tz_9 before tz_10.
 fn find_nets(folder: &Path) -> Vec<String> {
-    let _ = (folder, &UNFINISHED_NET_PREFIXES);
-    Vec::new()
+    let entries = fs::read_dir(folder)
+        .unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", folder.display())));
+    let mut nets = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".pt") || !entry.path().is_file() {
+            continue;
+        }
+        if UNFINISHED_NET_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            println!("skipping {name}: not a finished net");
+        } else if name.contains(',') {
+            println!("skipping {name}: a comma in the name would break the results file");
+        } else {
+            nets.push(name);
+        }
+    }
+    nets.sort_by_cached_key(|name| number_order(name));
+    nets
 }
 
 fn game_line(names: &[String], m: &Matchup) -> String {
@@ -269,16 +288,67 @@ fn game_line(names: &[String], m: &Matchup) -> String {
 
 /// Reads the lines written by `game_line`. Unknown nets are added to `names`.
 fn parse_games(text: &str, names: &mut Vec<String>) -> Vec<Matchup> {
-    let _ = (text, names, HashMap::<String, usize>::new());
-    Vec::new()
+    let mut index: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), i))
+        .collect();
+    let mut matchups = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(',').collect();
+        let counts: Vec<u32> = fields
+            .iter()
+            .skip(2)
+            .flat_map(|field| field.parse())
+            .collect();
+        let (&[a, b, _, _, _], &[wins, losses, draws]) = (&fields[..], &counts[..]) else {
+            eprintln!("ignoring a bad line in the saved games: {line}");
+            continue;
+        };
+        let [a, b] = [a, b].map(|name| {
+            *index.entry(name.to_string()).or_insert_with(|| {
+                names.push(name.to_string());
+                names.len() - 1
+            })
+        });
+        matchups.push(Matchup {
+            a,
+            b,
+            wins,
+            losses,
+            draws,
+        });
+    }
+    matchups
 }
 
 /// The matchups of one round. The nets are lined up by Elo (by name before any games), and each plays
 /// the nets 1, 2, 4, 8, ... places away: every net is connected to every other in a few steps, for
 /// far fewer games than a full round robin.
 fn schedule(nets: &[usize], played: &[Matchup], ratings: &Ratings) -> Vec<(usize, usize)> {
-    let _ = (nets, played, ratings, MAX_ELO_GAP);
-    Vec::new()
+    let has_played = |net| played.iter().any(|m| m.a == net || m.b == net);
+    let order: Vec<usize> = if played.is_empty() {
+        nets.to_vec()
+    } else {
+        ranking(ratings)
+            .into_iter()
+            .filter(|net| nets.contains(net))
+            .collect()
+    };
+    let mut pairs = Vec::new();
+    let mut distance = 1;
+    while distance < order.len() {
+        for (&a, &b) in order.iter().zip(&order[distance..]) {
+            let lopsided = has_played(a)
+                && has_played(b)
+                && (ratings.elo[a] - ratings.elo[b]).abs() > MAX_ELO_GAP;
+            if distance == 1 || !lopsided {
+                pairs.push((a, b));
+            }
+        }
+        distance *= 2;
+    }
+    pairs
 }
 
 /// Net indices, best first.
@@ -290,18 +360,110 @@ fn ranking(ratings: &Ratings) -> Vec<usize> {
 
 /// Most likely Elo of every net given all games together (Bradley-Terry model, a draw is half a win).
 fn fit(num_nets: usize, matchups: &[Matchup]) -> Ratings {
-    let _ = (matchups, PRIOR_SD);
-    Ratings {
-        elo: vec![0.0; num_nets],
-        covariance: vec![vec![0.0; num_nets]; num_nets],
+    let scale = std::f64::consts::LN_10 / 400.0;
+    let expected = |elo: &[f64], m: &Matchup| 1.0 / (1.0 + (scale * (elo[m.b] - elo[m.a])).exp());
+    // log-likelihood plus the prior; ln(1 + e^x) is written to survive large gaps
+    let objective = |elo: &[f64]| {
+        let softplus = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
+        let games: f64 = matchups
+            .iter()
+            .map(|m| {
+                let x = scale * (elo[m.a] - elo[m.b]);
+                m.score() * x - m.games() as f64 * softplus(x)
+            })
+            .sum();
+        games - elo.iter().map(|r| r * r).sum::<f64>() / (2.0 * PRIOR_SD * PRIOR_SD)
+    };
+
+    // Newton's method; the objective is concave, so halving bad steps always reaches the maximum
+    let mut elo = vec![0.0; num_nets];
+    loop {
+        let mut gradient: Vec<f64> = elo.iter().map(|r| -r / (PRIOR_SD * PRIOR_SD)).collect();
+        let mut information = vec![vec![0.0; num_nets]; num_nets];
+        for (i, row) in information.iter_mut().enumerate() {
+            row[i] = 1.0 / (PRIOR_SD * PRIOR_SD);
+        }
+        for m in matchups {
+            let p = expected(&elo, m);
+            let surplus = scale * (m.score() - m.games() as f64 * p);
+            gradient[m.a] += surplus;
+            gradient[m.b] -= surplus;
+            let weight = scale * scale * m.games() as f64 * p * (1.0 - p);
+            information[m.a][m.a] += weight;
+            information[m.b][m.b] += weight;
+            information[m.a][m.b] -= weight;
+            information[m.b][m.a] -= weight;
+        }
+        let covariance = inverse(information);
+        let step: Vec<f64> = covariance
+            .iter()
+            .map(|row| row.iter().zip(&gradient).map(|(c, g)| c * g).sum())
+            .collect();
+        if step.iter().all(|s: &f64| s.abs() < 1e-6) {
+            return Ratings { elo, covariance };
+        }
+        let current = objective(&elo);
+        let mut size = 1.0;
+        loop {
+            let next: Vec<f64> = elo.iter().zip(&step).map(|(r, s)| r + size * s).collect();
+            if objective(&next) > current {
+                elo = next;
+                break;
+            }
+            size /= 2.0;
+            if size < 1e-6 {
+                return Ratings { elo, covariance }; // as good as f64 gets
+            }
+        }
     }
+}
+
+/// Inverse of a symmetric positive definite matrix (Gauss-Jordan, which needs no pivoting then).
+fn inverse(mut m: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let n = m.len();
+    for (i, row) in m.iter_mut().enumerate() {
+        row.extend((0..n).map(|j| if i == j { 1.0 } else { 0.0 }));
+    }
+    for i in 0..n {
+        let pivot = m[i][i];
+        m[i].iter_mut().for_each(|x| *x /= pivot);
+        let pivot_row = m[i].clone();
+        for (j, row) in m.iter_mut().enumerate() {
+            if j != i {
+                let factor = row[i];
+                row.iter_mut()
+                    .zip(&pivot_row)
+                    .for_each(|(x, p)| *x -= factor * p);
+            }
+        }
+    }
+    m.into_iter().map(|row| row[n..].to_vec()).collect()
+}
+
+/// Sort key: digits compare as numbers, everything else as text.
+fn number_order(name: &str) -> Vec<(u64, String)> {
+    let mut key = vec![(0u64, String::new())];
+    let mut in_number = false;
+    for c in name.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            if !in_number {
+                key.push((0, String::new()));
+            }
+            let number = &mut key.last_mut().unwrap().0;
+            *number = number.saturating_mul(10).saturating_add(digit as u64);
+        } else {
+            key.last_mut().unwrap().1.push(c);
+        }
+        in_number = c.is_ascii_digit();
+    }
+    key
 }
 
 impl Ratings {
     /// The Elo difference between two nets is known to within +/- this (95%).
     fn margin(&self, i: usize, j: usize) -> f64 {
-        let _ = (i, j, &self.covariance);
-        0.0
+        let c = &self.covariance;
+        1.96 * (c[i][i] + c[j][j] - 2.0 * c[i][j]).max(0.0).sqrt()
     }
 }
 
@@ -328,8 +490,32 @@ struct Row {
 
 /// Every net that has played, best first.
 fn rows(matchups: &[Matchup], ratings: &Ratings) -> Vec<Row> {
-    let _ = (matchups, ratings);
-    Vec::new()
+    let mut games = vec![0; ratings.elo.len()];
+    let mut scores = vec![0.0; ratings.elo.len()];
+    for m in matchups {
+        games[m.a] += m.games();
+        games[m.b] += m.games();
+        scores[m.a] += m.score();
+        scores[m.b] += m.games() as f64 - m.score();
+    }
+    let order: Vec<usize> = ranking(ratings)
+        .into_iter()
+        .filter(|&net| games[net] > 0)
+        .collect();
+    order
+        .iter()
+        .enumerate()
+        .map(|(i, &net)| Row {
+            net,
+            elo: ratings.elo[net] - ratings.elo[order[0]],
+            margin: ratings.margin(order[0], net),
+            games: games[net],
+            score: scores[net] / games[net] as f64,
+            clearly_above_next: order
+                .get(i + 1)
+                .map(|&next| ratings.elo[net] - ratings.elo[next] > ratings.margin(net, next)),
+        })
+        .collect()
 }
 
 fn ranking_table(names: &[String], matchups: &[Matchup], ratings: &Ratings) -> String {
@@ -472,8 +658,8 @@ async fn play_game(
         .await;
         bs.play(mv);
     }
-    let _ = Color::White;
-    None
+    bs.winner()
+        .map(|colour| (colour == Color::White) == engine0_white)
 }
 
 fn search_settings() -> SearchSettings {
