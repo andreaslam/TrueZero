@@ -1,0 +1,227 @@
+//! Lets data generators on other PCs join the training server over the internet.
+//!
+//! A program on the server's own PC connects as before. A connection from any other address must
+//! first send the join key. It is then relayed to the server through a local connection of its own,
+//! so a slow or dead internet link never holds up the server.
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, Shutdown, SocketAddr, TcpStream},
+    path::Path,
+    time::Duration,
+};
+
+use crate::message_types::{Entity, MessageServer, MessageType};
+
+pub const SERVER_PORT: u16 = 38475;
+
+/// Where a data generator finds the server.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ServerAddress {
+    pub address: String,
+    /// `None` for the server on this PC.
+    pub key: Option<String>,
+}
+
+impl ServerAddress {
+    /// Reads the command line: nothing (the server on this PC), or the server's IP and join key.
+    pub fn from_args(_args: &[String]) -> Result<Self, String> {
+        Err("todo".to_string())
+    }
+}
+
+/// The join key kept in `path`, or a new random one saved there.
+pub fn load_or_create_key(_path: &Path) -> String {
+    String::new()
+}
+
+fn parse_ip_response(_response: &str) -> Option<IpAddr> {
+    None
+}
+
+/// Serves one connection from another PC until either side closes it.
+pub fn relay_remote(_remote: TcpStream, _key: &str, _server: SocketAddr) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message_types::{DataFileType, Statistics};
+    use std::{net::TcpListener, thread, time::Instant};
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn wire(purpose: MessageType) -> String {
+        serde_json::to_string(&MessageServer { purpose }).unwrap() + "\n"
+    }
+
+    fn games() -> String {
+        wire(MessageType::JobSendData(vec![DataFileType::BinFile(vec![1, 2, 3])]))
+    }
+
+    /// A relay between a fake joining PC and a fake server; returns the PC's end and the listener
+    /// that the relay connects to.
+    fn start_relay() -> (TcpStream, TcpListener) {
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let pc = TcpStream::connect(public.local_addr().unwrap()).unwrap();
+        pc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (remote, _) = public.accept().unwrap();
+        thread::spawn(move || relay_remote(remote, KEY, server_addr));
+        (pc, server)
+    }
+
+    fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                return Some(stream);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn joined() -> (TcpStream, TcpStream) {
+        let (mut pc, listener) = start_relay();
+        pc.write_all(format!("{KEY}\n").as_bytes()).unwrap();
+        let server = accept_within(&listener, Duration::from_secs(5)).expect("not let in");
+        (pc, server)
+    }
+
+    fn next_line(stream: &TcpStream) -> String {
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line
+    }
+
+    #[test]
+    fn no_arguments_means_the_server_on_this_pc() {
+        let local = ServerAddress::from_args(&[]).unwrap();
+        assert_eq!(local.address, "127.0.0.1:38475");
+        assert_eq!(local.key, None);
+    }
+
+    #[test]
+    fn an_ip_and_a_key_join_another_pc() {
+        let other = ServerAddress::from_args(&args(&["203.0.113.7", KEY])).unwrap();
+        assert_eq!(other.address, "203.0.113.7:38475");
+        assert_eq!(other.key.as_deref(), Some(KEY));
+        // a router may forward another port
+        let other = ServerAddress::from_args(&args(&["203.0.113.7:5000", KEY])).unwrap();
+        assert_eq!(other.address, "203.0.113.7:5000");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_key_is_an_error() {
+        assert!(ServerAddress::from_args(&args(&["203.0.113.7", KEY])).is_ok());
+        assert!(ServerAddress::from_args(&args(&["203.0.113.7"])).is_err());
+        assert!(ServerAddress::from_args(&args(&["203.0.113.7", "short"])).is_err());
+        assert!(ServerAddress::from_args(&args(&["203.0.113.7", KEY, "extra"])).is_err());
+    }
+
+    #[test]
+    fn the_key_is_random_and_survives_a_restart() {
+        let folder = std::env::temp_dir().join(format!("tz_join_{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let (a, b) = (folder.join("a.txt"), folder.join("b.txt"));
+        let key = load_or_create_key(&a);
+        assert_eq!(key.len(), 32);
+        assert!(key.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(load_or_create_key(&a), key);
+        assert_ne!(load_or_create_key(&b), key);
+        // a damaged file must not become an empty key that lets everyone in
+        std::fs::write(&a, "").unwrap();
+        assert_eq!(load_or_create_key(&a).len(), 32);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn reads_the_ip_from_the_reply_and_nothing_else() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n203.0.113.7\n";
+        assert_eq!(parse_ip_response(ok), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(parse_ip_response("HTTP/1.1 200 OK\r\n\r\n<html>log in</html>"), None);
+        assert_eq!(parse_ip_response(""), None);
+    }
+
+    #[test]
+    fn a_wrong_key_never_reaches_the_server() {
+        let (mut pc, listener) = start_relay();
+        let wrong = KEY.replace('0', "f");
+        pc.write_all(format!("{wrong}\n{}", games()).as_bytes()).unwrap();
+        assert!(accept_within(&listener, Duration::from_millis(500)).is_none());
+        // closed, not left hanging (a reset is as good as an end of file)
+        assert!(matches!(pc.read(&mut [0; 1]), Ok(0) | Err(_)));
+        let (_pc, _server) = joined();
+    }
+
+    #[test]
+    fn a_joined_pc_can_send_games_but_not_nets_or_paths() {
+        let (mut pc, server) = joined();
+        for refused in [
+            MessageType::NewNetworkData(vec![1]),
+            MessageType::JobSendPath("x".to_string()),
+            MessageType::Initialise(Entity::PythonTraining),
+        ] {
+            pc.write_all(wire(refused).as_bytes()).unwrap();
+        }
+        pc.write_all(b"not json\n").unwrap();
+        let allowed = [
+            wire(MessageType::Initialise(Entity::RustDataGen)),
+            wire(MessageType::RequestingNet()),
+            wire(MessageType::StatisticsSend(Statistics::EvalsPerSecond(5))),
+            games(),
+        ];
+        pc.write_all(allowed.concat().as_bytes()).unwrap();
+        let mut reader = BufReader::new(&server);
+        for expected in allowed {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, expected);
+        }
+    }
+
+    #[test]
+    fn a_joined_pc_gets_its_id_and_nets_but_not_everyones_games() {
+        let (pc, mut server) = joined();
+        let id = wire(MessageType::IdentityConfirmation((Entity::RustDataGen, 2)));
+        let net = wire(MessageType::NewNetworkData(vec![9; 1000]));
+        server.write_all((games() + &id + &games() + &net).as_bytes()).unwrap();
+        let mut reader = BufReader::new(&pc);
+        for expected in [id, net] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, expected);
+        }
+    }
+
+    #[test]
+    fn a_pc_that_stops_reading_does_not_hold_up_the_server() {
+        let (_pc, mut server) = joined();
+        server.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        // far more than the socket buffers hold
+        let net = wire(MessageType::NewNetworkData(vec![200; 10_000_000]));
+        for _ in 0..3 {
+            server.write_all(net.as_bytes()).expect("the server was held up");
+        }
+    }
+
+    #[test]
+    fn closing_one_side_closes_the_other() {
+        let (pc, server) = joined();
+        drop(pc);
+        assert_eq!(next_line(&server), "");
+        let (pc, server) = joined();
+        drop(server);
+        assert_eq!(next_line(&pc), "");
+    }
+}
