@@ -21,6 +21,7 @@ use tzrust::{
     debug_print,
     executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
     fileformat::BinaryOutput,
+    join::ServerAddress,
     mcts_trainer::VIRTUAL_LEAVES,
     message_types::{DataFileType, Entity, MessageServer, MessageType, Statistics},
     selfplay::{self_play_settings, CollectorMessage, DataGen, NUM_EXECUTORS},
@@ -49,10 +50,6 @@ fn net_file_checksum(file_path: &str) -> io::Result<String> {
     }
     Ok(format!("{:x}", checksum.finalize()))
 }
-
-/// Training server address.
-const SERVER_HOST: &str = "127.0.0.1";
-const SERVER_PORT: u16 = 38475;
 
 /// Games in progress are saved this often, and on Ctrl+C, and carried on at the next start. In
 /// hidden/, which the trainer moves aside when a new run starts.
@@ -112,6 +109,12 @@ fn save_games_main(games: &UnfinishedGames) {
 }
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let server = ServerAddress::from_args(&args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+
     tch::set_num_threads(1);
     tch::set_num_interop_threads(1);
     let logical_cpus = num_cpus::get();
@@ -147,13 +150,24 @@ fn main() {
         std::process::exit(1);
     }));
 
-    let server_addr = format!("{SERVER_HOST}:{SERVER_PORT}");
+    let mut told = false;
     let mut stream = loop {
-        match TcpStream::connect(&server_addr) {
+        match TcpStream::connect(&server.address) {
             Ok(s) => break s,
-            Err(_) => continue,
+            Err(e) => {
+                if !told {
+                    println!("No answer from {} yet ({e}); trying until it answers", server.address);
+                    told = true;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     };
+    if let Some(key) = &server.key {
+        stream
+            .write_all(format!("{key}\n").as_bytes())
+            .expect("Failed to send the join key");
+    }
 
     let message = MessageServer {
         purpose: MessageType::Initialise(Entity::RustDataGen),
@@ -512,8 +526,11 @@ fn commander_main(
     let mut curr_net_checksum: Option<String> = None;
     loop {
         let mut recv_msg = String::new();
-        if let Err(_) = reader.read_line(&mut recv_msg) {
-            return;
+        if !matches!(reader.read_line(&mut recv_msg), Ok(n) if n > 0) {
+            if !is_initialised {
+                panic!("the server closed the connection; if it is on another PC, check the join key");
+            }
+            panic!("the server closed the connection");
         }
         let message = match serde_json::from_str::<MessageServer>(&recv_msg) {
             Ok(message) => message,

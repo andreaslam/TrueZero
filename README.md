@@ -115,6 +115,18 @@ cargo run --bin server --release
 
 These three are enough: every new network goes straight to self-play. To make a new network beat the current one first, set `GATING` to `true` in `message_types.rs`, rebuild, and also run `cargo run --bin trainenginetest --release`.
 
+### Self-play on more PCs
+
+When `server` starts, it prints this network's public IP address and a command. Run that command on another PC, in `src/rust` of a clone at the same commit, and its games join the run:
+
+```
+cargo run --bin main --release -- <IP> <join key>
+```
+
+- TCP port 38475 must be open to the server's PC, in the router and in the firewall. `server` cannot open it.
+- The join key is in `join_key.txt` in the project root. Keep it private. Delete the file and restart `server` for a new one.
+- A joined PC can send games and statistics only. The connection is not encrypted; on a network you do not trust, use a VPN such as Tailscale and give the server's VPN address in place of the public IP.
+
 To start a new run, close every TrueZero program and change `RUN_NAME` in `client.py`. The next start of `client.py` moves the old `nets/`, `hidden/` and `log.npz` to `runs/before_<RUN_NAME>/`; later starts continue the run.
 
 ### Lichess bot

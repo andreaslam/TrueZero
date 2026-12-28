@@ -20,6 +20,7 @@ pub mod dirichlet;
 pub mod elo;
 pub mod executor;
 pub mod fileformat;
+pub mod join;
 pub mod mcts;
 pub mod mcts_trainer;
 pub mod message_types;
