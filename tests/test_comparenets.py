@@ -237,6 +237,15 @@ class MainTests(CompareCase):
         with self.assertRaisesRegex(SystemExit, "temp_games_2"):
             comparenets.main()
 
+    def test_changed_losses_or_architecture_are_refused(self):
+        comparenets.main()
+        with mock.patch.object(comparenets.TRAIN_SETTINGS, "policy_weight", 5):
+            with self.assertRaisesRegex(SystemExit, "settings"):
+                comparenets.main()
+        comparenets.NETS["b"] = comparenets.Candidate(tiny(16), 1e-3)
+        with self.assertRaisesRegex(SystemExit, "settings"):
+            comparenets.main()
+
     def test_no_games_is_a_clean_stop(self):
         shutil.rmtree(self.games)
         with self.assertRaisesRegex(SystemExit, "no usable data files"):
