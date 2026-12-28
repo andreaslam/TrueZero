@@ -89,15 +89,47 @@ impl DataGen {
         id: usize,
         cache: &mut LruCache<CacheEntryKey, ZeroEvaluationAbs>,
         custom_startpos: Option<BoardStack>,
+        pause_receiver: Option<watch::Receiver<bool>>,
+    ) -> Simulation {
+        self.resume_game(
+            tensor_exe_send,
+            nps_sender,
+            settings,
+            id,
+            cache,
+            custom_startpos,
+            pause_receiver,
+            Vec::new(),
+            |_| {},
+        )
+        .await
+    }
+
+    /// [`Self::play_game`], carrying on after `positions` if there are any (they then decide the
+    /// board, not `custom_startpos`). `on_move` is called with every new position.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_game(
+        &self,
+        tensor_exe_send: &Sender<Packet>,
+        nps_sender: &Sender<CollectorMessage>,
+        settings: &SearchSettings,
+        id: usize,
+        cache: &mut LruCache<CacheEntryKey, ZeroEvaluationAbs>,
+        custom_startpos: Option<BoardStack>,
         mut pause_receiver: Option<watch::Receiver<bool>>,
+        mut positions: Vec<Position>,
+        mut on_move: impl FnMut(&Position),
     ) -> Simulation {
         let _sw = Instant::now();
-        let mut bs = match custom_startpos {
-            Some(bs) => bs,
-            None => BoardStack::new(Board::default()),
+        let mut bs = match (positions.last(), custom_startpos) {
+            (Some(last), _) => {
+                let mut bs = last.board.clone();
+                bs.play(last.played_mv);
+                bs
+            }
+            (None, Some(bs)) => bs,
+            (None, None) => BoardStack::new(Board::default()),
         };
-        // let mut value: Vec<f32> = Vec::new();
-        let mut positions: Vec<Position> = Vec::new();
         let _thread_name = std::thread::current()
             .name()
             .unwrap_or("unnamed")
@@ -196,6 +228,7 @@ impl DataGen {
                 .await
                 .unwrap();
             bs.play(final_mv);
+            on_move(&pos);
             positions.push(pos);
         }
         let tz = Simulation {

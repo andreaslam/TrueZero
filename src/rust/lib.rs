@@ -27,6 +27,7 @@ pub mod mvs;
 pub mod selfplay;
 pub mod settings;
 pub mod uci;
+pub mod unfinished;
 pub mod utils;
 
 #[cfg(test)]
