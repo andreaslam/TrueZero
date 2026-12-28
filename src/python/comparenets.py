@@ -12,6 +12,7 @@ Every parameter is a constant below. Run from src/python:
     uv run python comparenets.py
 """
 
+import hashlib
 import json
 import math
 import os
@@ -360,6 +361,12 @@ def print_results(results):
         )
 
 
+def shapes_hash(net):
+    """Changes when a parameter or buffer is added, removed or resized."""
+    shapes = [(key, tuple(value.shape)) for key, value in net.state_dict().items()]
+    return hashlib.sha256(repr(shapes).encode()).hexdigest()
+
+
 def load_plan(folder, games):
     """The settings and games of this comparison, fixed at its first start."""
     settings = {
@@ -373,7 +380,15 @@ def load_plan(folder, games):
         "weight_decay": WEIGHT_DECAY,
         "lr_warmup_steps": LR_WARMUP_STEPS,
         "lr_final": LR_FINAL,
-        "nets": {name: candidate.lr for name, candidate in NETS.items()},
+        "losses": {
+            key: value
+            for key, value in vars(TRAIN_SETTINGS).items()
+            if isinstance(value, (bool, int, float))
+        },
+        "nets": {
+            name: {"lr": candidate.lr, "shapes": shapes_hash(candidate.make())}
+            for name, candidate in NETS.items()
+        },
     }
     path = os.path.join(folder, "plan.json")
     if not os.path.exists(path):
