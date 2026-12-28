@@ -11,7 +11,7 @@ use std::{
     num::NonZeroUsize,
     panic,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tzrust::{
@@ -58,6 +58,25 @@ const SERVER_PORT: u16 = 38475;
 /// hidden/, which the trainer moves aside when a new run starts.
 const UNFINISHED_GAMES_FILE: &str = "hidden/unfinished_games.bin";
 const SAVE_GAMES_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// The games in progress, for the panic hook.
+static GAMES: OnceLock<Arc<UnfinishedGames>> = OnceLock::new();
+
+/// Saves the games in progress before a panic ends the program, as when the server is stopped
+/// first. On another thread and with a time limit, because the panicking thread may hold a lock.
+fn save_games_after_panic() {
+    let Some(games) = GAMES.get().cloned() else {
+        return;
+    };
+    let (done_send, done_recv) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let _ = done_send.send(games.save());
+    });
+    match done_recv.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(count)) => eprintln!("Saved {count} unfinished games; they carry on at the next start."),
+        other => eprintln!("[Warning] could not save the unfinished games: {other:?}"),
+    }
+}
 
 /// Saves the games in progress every `SAVE_GAMES_EVERY`, and on Ctrl+C before ending the program.
 fn save_games_main(games: &UnfinishedGames) {
@@ -124,6 +143,7 @@ fn main() {
 
     panic::set_hook(Box::new(|panic_info| {
         eprintln!("Panic occurred: {}", panic_info);
+        save_games_after_panic();
         std::process::exit(1);
     }));
 
@@ -210,6 +230,7 @@ fn main() {
         let resumed = saved.iter().filter(|positions| !positions.is_empty()).count();
         println!("Carrying on {resumed} unfinished games, {} new", num_generators - resumed);
         let games = Arc::new(games);
+        let _ = GAMES.set(games.clone());
         let games_to_save = games.clone();
         let _ = s
             .builder()
