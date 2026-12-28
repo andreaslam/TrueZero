@@ -8,7 +8,7 @@
 //! name, so give a changed net a new name.
 
 use cozy_chess::{Board, Color, GameStatus};
-use flume::{Receiver, Sender};
+use flume::{Receiver, RecvTimeoutError, Selector, Sender};
 use futures::executor::ThreadPool;
 use lru::LruCache;
 use rand::seq::SliceRandom;
@@ -21,17 +21,23 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tch::{CModule, Device, IValue, Kind, Tensor};
 use tzrust::{
     boardmanager::{engine_index, BoardStack},
     data_path, data_path_str,
-    executor::{executor_main, Packet, TEMP_NETWORK_PREFIX},
+    executor::{
+        evaluate, half_precision_is_safe, BatchBuffers, Packet, ReturnMessage, ReturnPacket,
+        TEMP_NETWORK_PREFIX,
+    },
     mcts::get_move,
-    mcts_trainer::{EvalMode, TypeRequest::NonTrainerSearch, VIRTUAL_LEAVES},
+    mcts_trainer::{EvalMode, Net, TypeRequest::NonTrainerSearch, VIRTUAL_LEAVES},
     mvs::get_contents,
     selfplay::self_play_settings,
     settings::{
@@ -44,10 +50,11 @@ use tzrust::{
 const USE_SELF_PLAY_SETTINGS: bool = false;
 const NODES: u128 = 100;
 
-/// Every opening is played twice, once with each colour.
-const OPENINGS_PER_MATCHUP: usize = 20;
-/// Matchups played at once. Each has its own two executors, so fewer matchups use less of the GPU.
-const PARALLEL_MATCHUPS: usize = 4;
+/// Every opening is played twice, once with each colour. Small folders play more openings, so that
+/// a round is long enough to keep the GPU busy.
+const MIN_OPENINGS_PER_MATCHUP: usize = 20;
+/// Games played at once, over all matchups. More means larger batches, but later first results.
+const GAMES_AT_ONCE: usize = 2048;
 /// Stop once every net's Elo is known to within this (95%)...
 const TARGET_MARGIN: f64 = 20.0;
 /// ...or after this many rounds.
@@ -60,8 +67,16 @@ const MAX_ELO_GAP: f64 = 400.0;
 const PRIOR_SD: f64 = 1000.0;
 
 const INPUT_PLANES: i64 = 21;
-const EXECUTOR_BATCH_SIZE: usize = 1024;
-const POOL_THREADS: usize = 6;
+const MAX_BATCH_SIZE: usize = 1024;
+/// Threads that evaluate positions, each for its own share of the nets: one prepares and unpacks a
+/// batch while the batch of the other is on the GPU.
+const NUM_EVALUATORS: usize = 2;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+// totals for the progress line
+static EVALUATIONS: AtomicU64 = AtomicU64::new(0);
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static MOVES: AtomicU64 = AtomicU64::new(0);
 
 /// Files the programs of a run write to nets/ and delete again.
 const UNFINISHED_NET_PREFIXES: [&str; 4] = [
@@ -86,10 +101,13 @@ struct Ratings {
     covariance: Vec<Vec<f64>>,
 }
 
-struct Job {
+/// One game of matchup number `matchup` of the round.
+struct Game {
+    matchup: usize,
     a: usize,
     b: usize,
-    paths: [PathBuf; 2],
+    fen: String,
+    a_white: bool,
 }
 
 fn main() {
@@ -115,9 +133,9 @@ fn main() {
         .filter(|line| Board::from_fen(line, false).is_ok())
         .map(str::to_string)
         .collect();
-    if openings.len() < OPENINGS_PER_MATCHUP {
+    if openings.len() < MIN_OPENINGS_PER_MATCHUP {
         fail(&format!(
-            "fewer than {OPENINGS_PER_MATCHUP} openings in {openings_path}"
+            "fewer than {MIN_OPENINGS_PER_MATCHUP} openings in {openings_path}"
         ));
     }
 
@@ -166,43 +184,94 @@ fn main() {
         );
     }
 
-    let (job_send, job_recv) = flume::unbounded::<Job>();
-    let (result_send, result_recv) = flume::unbounded::<Option<Matchup>>();
+    let paths: Vec<PathBuf> = names[..num_nets]
+        .iter()
+        .map(|name| folder.join(name))
+        .collect();
+    let engines = Arc::new(start_evaluators(&paths));
+    let (game_send, game_recv) = flume::unbounded::<Game>();
+    let (result_send, result_recv) = flume::unbounded::<(usize, Option<bool>)>();
     let pool = ThreadPool::builder()
-        .pool_size(POOL_THREADS)
+        .pool_size(num_cpus::get().saturating_sub(NUM_EVALUATORS).max(1))
         .create()
         .unwrap();
-    let openings = Arc::new(openings);
-    for _ in 0..PARALLEL_MATCHUPS {
-        let (jobs, results) = (job_recv.clone(), result_send.clone());
-        let (pool, openings) = (pool.clone(), openings.clone());
-        thread::spawn(move || matchup_main(jobs, results, pool, openings));
+    for _ in 0..GAMES_AT_ONCE {
+        let (games, results, engines) = (game_recv.clone(), result_send.clone(), engines.clone());
+        pool.spawn_ok(async move {
+            while let Ok(game) = games.recv_async().await {
+                let players = [engines[game.a].clone(), engines[game.b].clone()];
+                let outcome = play_game(&game.fen, game.a_white, &players, search_settings()).await;
+                results.send((game.matchup, outcome)).unwrap();
+            }
+        });
     }
 
     let mut unsaved = String::new();
     for round in 1..=MAX_ROUNDS {
         let ratings = fit(names.len(), &matchups);
-        let present: Vec<usize> = (0..num_nets)
-            .filter(|&net| folder.join(&names[net]).is_file())
-            .collect();
-        let pairs = schedule(&present, &matchups, &ratings);
-        if pairs.is_empty() {
-            fail("fewer than 2 nets are left in the folder");
+        let present: Vec<usize> = (0..num_nets).collect();
+        let mut pairs = schedule(&present, &matchups, &ratings);
+        // the games of one net close together: fewer nets are in play at once, so larger batches
+        let mut place = vec![0; names.len()];
+        for (i, &(a, _)) in pairs.iter().enumerate().rev() {
+            place[a] = i;
         }
-        println!(
-            "round {round}: {} matchups, {} games",
-            pairs.len(),
-            pairs.len() * OPENINGS_PER_MATCHUP * 2
-        );
+        pairs.sort_by_key(|&(a, _)| place[a]);
+
+        let num_openings = openings_per_matchup(pairs.len()).min(openings.len());
+        let games_each = num_openings * 2;
+        let num_games = pairs.len() * games_each;
+        println!("round {round}: {} matchups, {num_games} games", pairs.len());
         let start = Instant::now();
-        for &(a, b) in &pairs {
-            let paths = [folder.join(&names[a]), folder.join(&names[b])];
-            job_send.send(Job { a, b, paths }).unwrap();
+        for (matchup, &(a, b)) in pairs.iter().enumerate() {
+            for fen in openings.choose_multiple(&mut rand::thread_rng(), num_openings) {
+                for a_white in [true, false] {
+                    let fen = fen.clone();
+                    let game = Game {
+                        matchup,
+                        a,
+                        b,
+                        fen,
+                        a_white,
+                    };
+                    game_send.send(game).unwrap();
+                }
+            }
         }
-        for done in 1..=pairs.len() {
-            let Some(m) = result_recv.recv().unwrap() else {
-                continue; // a net was deleted meanwhile
+
+        let mut playing: Vec<Matchup> = pairs
+            .iter()
+            .map(|&(a, b)| Matchup {
+                a,
+                b,
+                wins: 0,
+                losses: 0,
+                draws: 0,
+            })
+            .collect();
+        let mut progress = Progress::new();
+        let (mut games_done, mut done) = (0, 0);
+        while games_done < num_games {
+            let result = result_recv.recv_timeout(progress.time_left());
+            progress.print_if_due(games_done, num_games);
+            let (matchup, outcome) = match result {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(e) => panic!("{e}"),
             };
+            games_done += 1;
+            let m = &mut playing[matchup];
+            match outcome {
+                Some(true) => m.wins += 1,
+                Some(false) => m.losses += 1,
+                None => m.draws += 1,
+            }
+            // only whole matchups count: the games that finish first are not typical
+            if m.games() as usize != games_each {
+                continue;
+            }
+            let m = *m;
+            done += 1;
             println!(
                 "[{done}/{}] {} vs {}: w: {}, l: {}, d: {}",
                 pairs.len(),
@@ -659,74 +728,131 @@ fn ranking_csv(
     csv
 }
 
-/// Plays matchups one after another, with one executor per side that is kept between them.
-fn matchup_main(
-    jobs: Receiver<Job>,
-    results: Sender<Option<Matchup>>,
-    pool: ThreadPool,
-    openings: Arc<Vec<String>>,
-) {
-    let settings = search_settings();
-    let start_executor = || {
-        let (net_send, net_recv) = flume::bounded::<String>(1);
-        let (packet_send, packet_recv) = flume::unbounded::<Packet>();
-        let (ready_send, ready_recv) = flume::bounded::<bool>(1);
-        thread::spawn(move || {
-            executor_main(
-                net_recv,
-                packet_recv,
-                EXECUTOR_BATCH_SIZE,
-                None,
-                Some(ready_send),
-                0,
-            )
-        });
-        (net_send, packet_send, ready_recv)
-    };
-    let executors = [start_executor(), start_executor()];
-    let engines = [executors[0].1.clone(), executors[1].1.clone()];
+/// Openings per matchup in a round of `num_matchups`, enough for at least `GAMES_AT_ONCE` games.
+fn openings_per_matchup(num_matchups: usize) -> usize {
+    MIN_OPENINGS_PER_MATCHUP.max(GAMES_AT_ONCE.div_ceil(2 * num_matchups))
+}
 
-    while let Ok(job) = jobs.recv() {
-        if !job.paths.iter().all(|path| path.is_file()) {
-            println!("skipping a matchup, a net was deleted: {:?}", job.paths);
-            results.send(None).unwrap();
-            continue;
-        }
-        for ((net_send, _, _), path) in executors.iter().zip(&job.paths) {
-            net_send.send(path.to_string_lossy().into_owned()).unwrap();
-        }
-        for (_, _, ready) in &executors {
-            ready.recv().unwrap();
-        }
+/// Prints what happened since the last line, every `PROGRESS_INTERVAL`.
+struct Progress {
+    last: Instant,
+    totals: [u64; 3],
+}
 
-        let (outcome_send, outcome_recv) = flume::unbounded::<Option<bool>>();
-        for fen in openings.choose_multiple(&mut rand::thread_rng(), OPENINGS_PER_MATCHUP) {
-            for a_white in [true, false] {
-                let (fen, engines, outcome) = (fen.clone(), engines.clone(), outcome_send.clone());
-                pool.spawn_ok(async move {
-                    outcome
-                        .send(play_game(&fen, a_white, &engines, settings).await)
-                        .unwrap();
-                });
-            }
+impl Progress {
+    fn new() -> Self {
+        Progress {
+            last: Instant::now(),
+            totals: Self::totals(),
         }
-        drop(outcome_send);
-        let mut m = Matchup {
-            a: job.a,
-            b: job.b,
-            wins: 0,
-            losses: 0,
-            draws: 0,
-        };
-        for outcome in outcome_recv.iter() {
-            match outcome {
-                Some(true) => m.wins += 1,
-                Some(false) => m.losses += 1,
-                None => m.draws += 1,
-            }
-        }
-        results.send(Some(m)).unwrap();
     }
+
+    fn totals() -> [u64; 3] {
+        [&EVALUATIONS, &BATCHES, &MOVES].map(|total| total.load(Relaxed))
+    }
+
+    fn time_left(&self) -> Duration {
+        PROGRESS_INTERVAL.saturating_sub(self.last.elapsed())
+    }
+
+    fn print_if_due(&mut self, games_done: usize, num_games: usize) {
+        if !self.time_left().is_zero() {
+            return;
+        }
+        let seconds = self.last.elapsed().as_secs_f64();
+        let now = Self::totals();
+        let [evaluations, batches, moves] = [0, 1, 2].map(|i| (now[i] - self.totals[i]) as f64);
+        println!(
+            "{games_done}/{num_games} games, {:.0} moves/s, {:.0} evals/s, mean batch {:.0}",
+            moves / seconds,
+            evaluations / seconds,
+            evaluations / batches.max(1.0)
+        );
+        self.last = Instant::now();
+        self.totals = now;
+    }
+}
+
+/// Loads the nets and starts the threads that evaluate positions. Returns where to send the
+/// positions for each net.
+fn start_evaluators(paths: &[PathBuf]) -> Vec<Sender<Packet>> {
+    let (senders, receivers): (Vec<_>, Vec<_>) =
+        paths.iter().map(|_| flume::unbounded::<Packet>()).unzip();
+    for evaluator in 0..NUM_EVALUATORS {
+        let share = |i: usize| i % NUM_EVALUATORS == evaluator;
+        let paths: Vec<PathBuf> = (0..paths.len())
+            .filter(|&i| share(i))
+            .map(|i| paths[i].clone())
+            .collect();
+        let queues: Vec<Receiver<Packet>> = (0..receivers.len())
+            .filter(|&i| share(i))
+            .map(|i| receivers[i].clone())
+            .collect();
+        thread::spawn(move || evaluator_main(&paths, &queues));
+    }
+    senders
+}
+
+/// Evaluates the positions in `queues`, one queue per net.
+fn evaluator_main(paths: &[PathBuf], queues: &[Receiver<Packet>]) {
+    let nets: Vec<Net> = paths
+        .iter()
+        .map(|path| Net::new_with_device_id(&path.to_string_lossy(), 0))
+        .collect();
+    let Some(first) = nets.first() else { return };
+    let mut buffers = BatchBuffers::new(MAX_BATCH_SIZE, first.device);
+    let mut half_precision: Vec<Option<bool>> = vec![None; nets.len()];
+
+    while let Some((net, packets)) = next_batch(queues, MAX_BATCH_SIZE) {
+        let mut inputs = Vec::with_capacity(packets.len());
+        let mut replies = Vec::with_capacity(packets.len());
+        for packet in packets {
+            inputs.push(packet.job);
+            replies.push((packet.resender, packet.id));
+        }
+        let half = *half_precision[net]
+            .get_or_insert_with(|| half_precision_is_safe(&nets[net], &mut buffers, &inputs));
+        let (value, policy) =
+            evaluate(buffers.fill_input(&inputs), &nets[net], half).expect("Evaluation failed");
+        let (value, policy) = buffers.read_outputs(&value, &policy, inputs.len());
+        let value_rows = value.chunks_exact(value.len() / inputs.len());
+        let policy_rows = policy.chunks_exact(policy.len() / inputs.len());
+        for ((value, policy), (resender, id)) in value_rows.zip(policy_rows).zip(replies) {
+            let packet = (value.to_vec(), policy.to_vec());
+            let reply = ReturnMessage::ReturnMessage(Ok(ReturnPacket { packet, id }));
+            resender.send(reply).expect("a game stopped early");
+        }
+        EVALUATIONS.fetch_add(inputs.len() as u64, Relaxed);
+        BATCHES.fetch_add(1, Relaxed);
+    }
+}
+
+/// Takes up to `max_batch_size` requests from the longest queue, or waits for one if all are empty.
+/// Requests that wait do not get lost: games stop until they are answered, so the other queues dry
+/// up and a queue that was passed over becomes the longest. Returns `None` once nothing can arrive.
+fn next_batch<T>(queues: &[Receiver<T>], max_batch_size: usize) -> Option<(usize, Vec<T>)> {
+    let (longest, queue) = queues.iter().enumerate().max_by_key(|(_, q)| q.len())?;
+    let (net, first) = match queue.try_recv() {
+        Ok(request) => (longest, request),
+        Err(_) => {
+            let mut open: Vec<usize> = (0..queues.len()).collect();
+            loop {
+                if open.is_empty() {
+                    return None;
+                }
+                let selector = open.iter().fold(Selector::new(), |selector, &net| {
+                    selector.recv(&queues[net], move |request| (net, request.ok()))
+                });
+                match selector.wait() {
+                    (net, Some(request)) => break (net, request),
+                    (closed, None) => open.retain(|&net| net != closed),
+                }
+            }
+        }
+    };
+    let mut batch = vec![first];
+    batch.extend(queues[net].try_iter().take(max_batch_size - 1));
+    Some((net, batch))
 }
 
 /// Plays one game; returns whether engine 0 won, or `None` for a draw.
@@ -750,6 +876,7 @@ async fn play_game(
         )
         .await;
         bs.play(mv);
+        MOVES.fetch_add(1, Relaxed);
     }
     bs.winner()
         .map(|colour| (colour == Color::White) == engine0_white)
@@ -794,10 +921,7 @@ fn search_settings() -> SearchSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tzrust::{
-        elo::elo_wld,
-        executor::{ReturnMessage, ReturnPacket},
-    };
+    use tzrust::elo::elo_wld;
 
     fn matchup(a: usize, b: usize, wins: u32, losses: u32, draws: u32) -> Matchup {
         Matchup {
@@ -902,6 +1026,40 @@ mod tests {
             ratings.elo
         );
         assert_eq!(ranking(&ratings), (0..40).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_batch_comes_from_the_longest_queue() {
+        let (senders, queues): (Vec<_>, Vec<_>) = (0..3).map(|_| flume::unbounded()).unzip();
+        for (net, count) in [(0, 2), (1, 5), (2, 3)] {
+            (0..count).for_each(|i| senders[net].send(10 * net + i).unwrap());
+        }
+        assert_eq!(next_batch(&queues, 4), Some((1, vec![10, 11, 12, 13])));
+        assert_eq!(next_batch(&queues, 4), Some((2, vec![20, 21, 22])));
+        assert_eq!(next_batch(&queues, 4), Some((0, vec![0, 1])));
+        assert_eq!(next_batch(&queues, 4), Some((1, vec![14])));
+    }
+
+    #[test]
+    fn an_idle_evaluator_waits_for_any_queue_and_ends_with_the_senders() {
+        let (mut senders, queues): (Vec<_>, Vec<_>) = (0..3).map(|_| flume::unbounded()).unzip();
+        senders.remove(0); // a closed queue must not end the wait for the others
+        let sender = senders.pop().unwrap();
+        drop(senders);
+        let late = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            sender.send(7).unwrap();
+        });
+        assert_eq!(next_batch(&queues, 4), Some((2, vec![7])));
+        late.join().unwrap();
+        assert_eq!(next_batch::<i32>(&queues, 4), None);
+    }
+
+    #[test]
+    fn small_folders_play_enough_games_to_fill_the_gpu() {
+        assert_eq!(openings_per_matchup(482), 20); // 87 nets
+        assert_eq!(openings_per_matchup(1), GAMES_AT_ONCE / 2);
+        assert!(openings_per_matchup(3) * 2 * 3 >= GAMES_AT_ONCE);
     }
 
     fn unrated(n: usize) -> Ratings {
