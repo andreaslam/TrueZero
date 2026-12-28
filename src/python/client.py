@@ -92,6 +92,62 @@ def serialise_net(model):
     return buffer.getvalue()
 
 
+# The largest difference in any decoded output (value, WDL, policy probabilities) that folding may
+# cause; the same limit as for half precision in executor.rs.
+FOLD_TOLERANCE = 0.02
+
+
+def sample_positions(n, device):
+    """Network inputs that look like chess positions: scalar planes and sparse piece planes."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.zeros(n, 21, 8, 8)
+    x[:, 0] = 1
+    x[:, 2:6] = torch.randint(0, 2, (n, 4, 1, 1), generator=generator).float()
+    x[:, 7] = torch.randint(0, 50, (n, 1, 1), generator=generator).float()
+    piece = (torch.rand(n, 8, 8, generator=generator) / 0.035).long()
+    for plane in range(12):
+        x[:, 8 + plane] = (piece == plane).float()
+    return x.to(device)
+
+
+def decoded_outputs(model, x, half):
+    """The outputs as the search reads them, in half precision (CUDA only) if asked."""
+    with torch.no_grad(), torch.autocast("cuda", torch.float16, enabled=half):
+        value, policy = model(x)
+    value, policy = value.float(), policy.float()
+    return torch.cat(
+        [value[:, :1].tanh(), value[:, 1:4].softmax(1), value[:, 4:] / 100, policy.softmax(1)], 1
+    )
+
+
+def serialise_net_for_play(model):
+    """The net as bytes for the data generators, with BatchNorm folded into the convolutions.
+
+    The GPU then skips about half of the BatchNorm steps. This works on a copy: `model` keeps its
+    BatchNorm. The bytes are loaded again and compared with `model`; if anything is wrong, the net is
+    sent as it is.
+    """
+    plain = serialise_net(model)
+    try:
+        device = next(model.parameters()).device
+        copy = torch.jit.load(io.BytesIO(plain), map_location=device).eval()
+        buffer = io.BytesIO()
+        torch.jit.save(torch.jit.freeze(copy), buffer)
+        folded = torch.jit.load(io.BytesIO(buffer.getvalue()), map_location=device)
+
+        x = sample_positions(256, device)
+        expected = decoded_outputs(model, x, half=False)
+        for half in (False, True) if device.type == "cuda" else (False,):
+            difference = (decoded_outputs(folded, x, half) - expected).abs().max().item()
+            if not difference <= FOLD_TOLERANCE:  # also when it is NaN
+                raise RuntimeError(f"its outputs differ by {difference:.2g}")
+    except Exception as e:
+        print(f"[Warning] sending the net without folding BatchNorm: {e!r}")
+        return plain
+    print(f"[Training] BatchNorm folded for self-play (largest output difference {difference:.1e})")
+    return buffer.getvalue()
+
+
 def model_weights_checksum(model):
     checksum = hashlib.sha256()
 
@@ -1735,7 +1791,7 @@ def send_net_in_bytes(
 
         return False
 
-    net_send = serialise_net(model)
+    net_send = serialise_net_for_play(model)
 
     msg = {"NewNetworkData": [byte for byte in net_send]}
 

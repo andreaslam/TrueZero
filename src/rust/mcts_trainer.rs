@@ -109,6 +109,11 @@ impl Net {
         net.set_eval();
         Self { net, device }
     }
+    /// Whether the trainer folded BatchNorm into the convolutions (`serialise_net_for_play` in
+    /// client.py). Folding turns every weight into a constant, so no named parameters are left.
+    pub fn batch_norm_folded(&self) -> bool {
+        self.net.named_parameters().is_ok_and(|p| p.is_empty())
+    }
     fn device_for(id: Option<usize>) -> Device {
         let Some(id) = id else {
             return requested_device(None);

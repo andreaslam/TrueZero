@@ -425,6 +425,11 @@ pub fn executor_main(
                 Message::NewNetwork(Ok(graph)) => {
                     handle_new_graph(&mut network, Some(graph.into()), &thread_name, executor_id);
                     half_precision = None;
+                    if evals_per_sec_sender.is_some() {
+                        let folded = network.as_ref().is_some_and(Net::batch_norm_folded);
+                        let folded = if folded { "folded" } else { "NOT folded" };
+                        println!("[Executor {executor_id}] new net, BatchNorm {folded}");
+                    }
                     match executor_ready_sender {
                         Some(ref sender) => sender.send(true).unwrap(),
                         None => {}
