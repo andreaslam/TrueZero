@@ -390,6 +390,11 @@ def load_plan(folder, games):
             for name, candidate in NETS.items()
         },
     }
+    return open_plan(folder, games, settings)
+
+
+def open_plan(folder, games, settings):
+    """The game files for `settings`, chosen and saved in `folder` at the first start."""
     path = os.path.join(folder, "plan.json")
     if not os.path.exists(path):
         found = choose_files(games) if os.path.isdir(games) else []
