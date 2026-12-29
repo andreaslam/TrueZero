@@ -14,11 +14,14 @@ from unittest import mock
 
 import torch
 
+import candidates
 import comparenets
 import network
 from lib.data.group import split_index
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "kzero", "kzero_chess")
+
+DEFAULT_NETS = comparenets.NETS
 
 
 def tiny(hidden):
@@ -151,8 +154,10 @@ class MainTests(CompareCase):
         keep = []
         with mock.patch.object(comparenets.TRAIN_SETTINGS, "train_step", spy):
             comparenets.main()
-        self.assertEqual(len(seen), 4)  # 2 nets x 2 seeds
-        a0, b0, a1, b1 = seen.values()
+        self.assertEqual(
+            len(seen), 6
+        )  # 2 nets in the speed test, then 2 nets x 2 seeds
+        _, _, a0, b0, a1, b1 = seen.values()
         self.assertEqual(len(a0), 5)
         self.assertEqual(a0, b0)
         self.assertEqual(a1, b1)
@@ -262,6 +267,77 @@ class MainTests(CompareCase):
         with self.assertRaisesRegex(SystemExit, "b"):
             comparenets.main()
         self.assertFalse(os.path.exists(os.path.join(self.output, "state_0.pt")))
+
+
+class SmallPiecesTests(CompareCase):
+    """The Chessformer trains on pieces of each batch, because a whole one needs ~14 GB."""
+
+    def chessformer(self):
+        torch.manual_seed(0)
+        return candidates.Chessformer(d_model=16, depth=1, heads=2, d_ff=16)
+
+    def test_pieces_give_the_update_of_the_whole_batch(self):
+        data = comparenets.GameData(comparenets.list_data_files(self.games))
+        self.addCleanup(data.close)
+        batch = data.train_batch(seed=0, step=0)  # 8 positions: pieces of 3, 3 and 2
+        # low enough that the gradient is clipped
+        clip = mock.patch.object(comparenets.TRAIN_SETTINGS, "clip_norm", 0.5)
+        clip.start()
+        self.addCleanup(clip.stop)
+        after = []
+        for pieces_of in (8, 3):
+            net = self.chessformer()
+            # plain SGD shows the clipped gradient itself; AdamW would hide its scale
+            op = torch.optim.SGD(net.parameters(), lr=1.0)
+            comparenets.train_step(batch, net, op, pieces_of, comparenets.Metrics())
+            after.append(dict(net.named_parameters()))
+        start = dict(self.chessformer().named_parameters())
+        moved = [key for key in start if not torch.equal(start[key], after[0][key])]
+        self.assertGreater(len(moved), len(start) // 2)
+        for key in start:
+            self.assertTrue(
+                torch.allclose(after[0][key], after[1][key], atol=1e-5), key
+            )
+
+    def test_a_net_with_batch_norm_is_never_split(self):
+        # batch norm would see other statistics, so the update would change
+        comparenets.NETS["b"] = comparenets.Candidate(tiny(4), 1e-3, train_piece=4)
+        with self.assertRaisesRegex(SystemExit, "b.*batch norm"):
+            comparenets.main()
+
+    def test_the_default_nets(self):
+        defaults = {name: c.train_piece for name, c in DEFAULT_NETS.items()}
+        self.assertEqual(
+            defaults,
+            {
+                "ResNet (run 2)": None,
+                "ResNet + from-to head": None,
+                "Chessformer": 256,
+            },
+        )
+
+    def test_a_net_that_does_not_fit_stops_the_speed_test_with_its_name(self):
+        class TooBig(network.TrueNetXS):
+            def forward(self, x):
+                if self.training:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate 1 GiB")
+                return super().forward(x)
+
+        comparenets.NETS["b"] = comparenets.Candidate(TooBig, 1e-3)
+        with mock.patch.object(torch.jit, "script", lambda net: net):
+            with self.assertRaisesRegex(SystemExit, "b does not fit"):
+                comparenets.main()
+        self.assertFalse(os.path.exists(os.path.join(self.output, "results.json")))
+
+    def test_expected_hours(self):
+        self.patch("total_steps_for", lambda positions: 1000)
+        self.patch("BATCH_SIZE", 3600)
+        speed = {
+            "a": {"train_samples_per_s": 1000.0},
+            "b": {"train_samples_per_s": 500.0},
+        }
+        # 2 seeds x 3.6M samples: 1 h a seed for a, 2 h for b
+        self.assertAlmostEqual(comparenets.expected_hours(speed, 1), 6.0)
 
 
 class VerdictTests(unittest.TestCase):
