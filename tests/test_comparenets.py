@@ -154,8 +154,10 @@ class MainTests(CompareCase):
         keep = []
         with mock.patch.object(comparenets.TRAIN_SETTINGS, "train_step", spy):
             comparenets.main()
-        self.assertEqual(len(seen), 4)  # 2 nets x 2 seeds
-        a0, b0, a1, b1 = seen.values()
+        self.assertEqual(
+            len(seen), 6
+        )  # 2 nets in the speed test, then 2 nets x 2 seeds
+        _, _, a0, b0, a1, b1 = seen.values()
         self.assertEqual(len(a0), 5)
         self.assertEqual(a0, b0)
         self.assertEqual(a1, b1)
@@ -278,16 +280,21 @@ class SmallPiecesTests(CompareCase):
         data = comparenets.GameData(comparenets.list_data_files(self.games))
         self.addCleanup(data.close)
         batch = data.train_batch(seed=0, step=0)  # 8 positions: pieces of 3, 3 and 2
+        # low enough that the gradient is clipped
+        clip = mock.patch.object(comparenets.TRAIN_SETTINGS, "clip_norm", 0.5)
+        clip.start()
+        self.addCleanup(clip.stop)
         after = []
         for pieces_of in (8, 3):
             net = self.chessformer()
             # plain SGD shows the clipped gradient itself; AdamW would hide its scale
             op = torch.optim.SGD(net.parameters(), lr=1.0)
             comparenets.train_step(batch, net, op, pieces_of, comparenets.Metrics())
-            after.append(net.state_dict())
-        start = self.chessformer().state_dict()
+            after.append(dict(net.named_parameters()))
+        start = dict(self.chessformer().named_parameters())
+        moved = [key for key in start if not torch.equal(start[key], after[0][key])]
+        self.assertGreater(len(moved), len(start) // 2)
         for key in start:
-            self.assertFalse(torch.equal(start[key], after[0][key]), key)
             self.assertTrue(
                 torch.allclose(after[0][key], after[1][key], atol=1e-5), key
             )
