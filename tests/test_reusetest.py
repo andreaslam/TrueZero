@@ -211,6 +211,28 @@ class ResumeTests(ReuseCase):
             reusetest.main()
         self.assertEqual(self.results(), before)
 
+    def test_a_finished_test_prints_without_its_games(self):
+        reusetest.main()
+        shutil.rmtree(self.games)
+        with mock.patch("builtins.print") as out:
+            reusetest.main()
+        self.assertIn("0.5 uses", str(out.call_args_list))
+
+    def test_a_changed_value_target_is_refused(self):
+        reusetest.main()
+        zero = type(reusetest.TRAIN_SETTINGS.scalar_target)(0.0)
+        with mock.patch.object(reusetest.TRAIN_SETTINGS, "scalar_target", zero):
+            with self.assertRaisesRegex(SystemExit, "settings"):
+                reusetest.main()
+
+    def test_a_lost_start_net_is_named_after_the_games_of_the_test(self):
+        reusetest.main()
+        os.remove(self.start)
+        self.patch(comparenets, "MAX_POSITIONS", 54)  # now only the newest file
+        self.add_file(1798000000000000000)
+        with self.assertRaisesRegex(SystemExit, "before 1970"):
+            reusetest.main()
+
     def test_changed_settings_or_start_net_are_refused(self):
         reusetest.main()
         with mock.patch.object(reusetest, "USES", (0.2, 0.7)):
