@@ -309,14 +309,16 @@ def print_results(results, nets):
 def check_start_net(games):
     if os.path.exists(data_path(START_NET)):
         return
-    files = comparenets.choose_files(games) if os.path.isdir(games) else []
+    plan_path = data_path(f"{OUTPUT_FOLDER}/plan.json")
+    if os.path.exists(plan_path):
+        with open(plan_path) as f:
+            files = json.load(f)["files"]
+    else:
+        files = comparenets.choose_files(games) if os.path.isdir(games) else []
     if not files:
         raise SystemExit(f"[Error] no usable data files in {games}.")
     # client.py names a file temp_games_<time_ns> when it arrives
-    number = re.search(r"(\d+)$", files[0])
-    oldest = (
-        int(number.group(1)) / 1e9 if number else os.path.getmtime(files[0] + ".bin")
-    )
+    oldest = int(re.search(r"(\d+)$", files[0]).group(1)) / 1e9
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(oldest))
     raise SystemExit(
         f"[Error] {START_NET} is missing. Copy run 2's newest net (nets/tz_N.pt) saved "
@@ -347,6 +349,7 @@ def current_settings():
         "lr_drop_factor": client.LR_DROP_FACTOR,
         "weight_decay": client.WEIGHT_DECAY,
         "ema_decay": client.EMA_DECAY,
+        "scalar_target": TRAIN_SETTINGS.scalar_target.final,
         "losses": {
             key: value
             for key, value in vars(TRAIN_SETTINGS).items()
@@ -363,21 +366,33 @@ def main():
     if DEVICE != "cuda":
         print("[Warning] no GPU found: this will be very slow.")
 
-    data = ReuseData(comparenets.open_plan(folder, games, current_settings()))
+    settings = current_settings()
+    results_path = os.path.join(folder, "results.json")
+    results = None
+    if os.path.exists(results_path):
+        with open(results_path) as f:
+            results = json.load(f)
+        if results["finished"] and results["settings"] == settings:
+            print_results(results, nets)  # needs no games: the live run may delete them
+            return
+
+    data = ReuseData(comparenets.open_plan(folder, games, settings))
     try:
         positions = data.generated_positions()
         print(f"[Data] {len(data.files)} files, {positions:,} positions")
-        results_path = os.path.join(folder, "results.json")
-        if os.path.exists(results_path):
-            with open(results_path) as f:
-                results = json.load(f)
-        else:
+        if results is None:
             model = load_start_net()
             batch = pick_batch(model)
             shutil.copyfile(
                 data_path(START_NET), os.path.join(nets, net_name(START, 0))
             )
-            results = {"batch": batch, "start": evaluate(model, data), "seeds": {}}
+            results = {
+                "settings": settings,
+                "finished": False,
+                "batch": batch,
+                "start": evaluate(model, data),
+                "seeds": {},
+            }
             write_json(results_path, results)
         batch = results["batch"]
         print(f"[Training] batch {batch}")
@@ -398,6 +413,8 @@ def main():
                     continue
                 finished.update(train_run(name, seed, run_batch, labels, data, folder))
                 write_json(results_path, results)
+        results["finished"] = True
+        write_json(results_path, results)
         state_path = os.path.join(folder, "state.pt")
         if os.path.exists(state_path):
             os.remove(state_path)
