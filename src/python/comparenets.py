@@ -54,6 +54,7 @@ LR_FINAL = 1e-5  # cosine from the net's own peak
 class Candidate(NamedTuple):
     make: Callable[[], nn.Module]
     lr: float  # peak learning rate
+    train_piece: int | None = None
 
 
 BASELINE = "ResNet (run 2)"
@@ -209,6 +210,14 @@ def save_state(path, step, models, optimisers, history):
         "history": history,
     }
     write_atomically(path, lambda tmp: torch.save(state, tmp))
+
+
+def train_step(batch, model, op, piece, log):
+    raise NotImplementedError
+
+
+def expected_hours(speed, positions):
+    raise NotImplementedError
 
 
 def train_seed(seed, data, folder):
