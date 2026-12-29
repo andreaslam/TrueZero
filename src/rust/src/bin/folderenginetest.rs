@@ -3,7 +3,8 @@
 //! Usage: `folderenginetest [FOLDER]` (default: `nets`). FOLDER is a path that exists as given, or
 //! one relative to the workspace root.
 //!
-//! Stop it at any time: a table is printed after every round, finished matchups are saved in FOLDER,
+//! It plays until every net is clearly stronger than the next one in the ranking, or less than
+//! `MIN_ELO_GAP` apart. Stop it at any time: a table is printed after every round, finished matchups are saved in FOLDER,
 //! and the next start continues from them (also after adding nets). Results are stored under the file
 //! name, so give a changed net a new name.
 
@@ -11,7 +12,7 @@ use cozy_chess::{Board, Color, GameStatus};
 use flume::{Receiver, RecvTimeoutError, Selector, Sender};
 use futures::executor::ThreadPool;
 use lru::LruCache;
-use rand::seq::SliceRandom;
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use std::{
     collections::HashMap,
     env,
@@ -55,10 +56,12 @@ const NODES: u128 = 100;
 const MIN_OPENINGS_PER_MATCHUP: usize = 20;
 /// Games played at once, over all matchups. More means larger batches, but later first results.
 const GAMES_AT_ONCE: usize = 2048;
-/// Stop once every net's Elo is known to within this (95%)...
-const TARGET_MARGIN: f64 = 20.0;
-/// ...or after this many rounds.
-const MAX_ROUNDS: usize = 20;
+/// Neighbours in the ranking play on until one is clearly stronger, or until the difference is
+/// surely (95%) smaller than this: nets of equal strength would play forever otherwise.
+const MIN_ELO_GAP: f64 = 5.0;
+/// The gap between neighbours for which "clearly stronger" needs the fewest games. It does not
+/// affect how often that is wrong.
+const TYPICAL_ELO_GAP: f64 = 20.0;
 /// Nets further apart than this say little about each other, so only neighbours still play then.
 const MAX_ELO_GAP: f64 = 400.0;
 
@@ -127,7 +130,7 @@ fn main() {
         fail(&format!("folder not found: {}", folder.display()));
     }
     let openings_path = data_path_str("hidden/8moves_v3.epd");
-    let openings: Vec<String> = fs::read_to_string(&openings_path)
+    let mut openings: Vec<String> = fs::read_to_string(&openings_path)
         .unwrap_or_else(|e| fail(&format!("cannot read the openings {openings_path}: {e}")))
         .lines()
         .filter(|line| Board::from_fen(line, false).is_ok())
@@ -138,6 +141,10 @@ fn main() {
             "fewer than {MIN_OPENINGS_PER_MATCHUP} openings in {openings_path}"
         ));
     }
+
+    // always the same order, so that a pair can go on where it stopped: a repeated opening gives
+    // nearly the same game again, which is no new evidence
+    openings.shuffle(&mut StdRng::seed_from_u64(0));
 
     let mut names = find_nets(&folder);
     names.retain(|name| match check_net(&folder.join(name)) {
@@ -207,10 +214,12 @@ fn main() {
     }
 
     let mut unsaved = String::new();
-    for round in 1..=MAX_ROUNDS {
+    for round in 1.. {
         let ratings = fit(names.len(), &matchups);
-        let present: Vec<usize> = (0..num_nets).collect();
-        let mut pairs = schedule(&present, &matchups, &ratings);
+        let mut pairs = next_round(num_nets, &matchups, &ratings, openings.len());
+        if pairs.is_empty() {
+            break;
+        }
         // the games of one net close together: fewer nets are in play at once, so larger batches
         let mut place = vec![0; names.len()];
         for (i, &(a, _)) in pairs.iter().enumerate().rev() {
@@ -218,13 +227,18 @@ fn main() {
         }
         pairs.sort_by_key(|&(a, _)| place[a]);
 
-        let num_openings = openings_per_matchup(pairs.len()).min(openings.len());
-        let games_each = num_openings * 2;
-        let num_games = pairs.len() * games_each;
+        let new_openings: Vec<&[String]> = pairs
+            .iter()
+            .map(|&(a, b)| {
+                let unused = &openings[openings_used(a, b, &matchups).min(openings.len())..];
+                &unused[..openings_per_matchup(pairs.len()).min(unused.len())]
+            })
+            .collect();
+        let num_games = new_openings.iter().map(|o| o.len() * 2).sum();
         println!("round {round}: {} matchups, {num_games} games", pairs.len());
         let start = Instant::now();
         for (matchup, &(a, b)) in pairs.iter().enumerate() {
-            for fen in openings.choose_multiple(&mut rand::thread_rng(), num_openings) {
+            for fen in new_openings[matchup] {
                 for a_white in [true, false] {
                     let fen = fen.clone();
                     let game = Game {
@@ -267,7 +281,7 @@ fn main() {
                 None => m.draws += 1,
             }
             // only whole matchups count: the games that finish first are not typical
-            if m.games() as usize != games_each {
+            if m.games() as usize != new_openings[matchup].len() * 2 {
                 continue;
             }
             let m = *m;
@@ -302,16 +316,18 @@ fn main() {
         ) {
             eprintln!("cannot write {}: {e}", ranking_path.display());
         }
-        // deleted nets play no more, so they do not count here
-        let margins = rows(&matchups, &ratings, num_nets);
-        if margins
-            .iter()
-            .all(|row| row.net >= num_nets || row.margin <= TARGET_MARGIN)
-        {
-            println!("every net is within +/- {TARGET_MARGIN} Elo, done");
-            break;
-        }
     }
+    let ratings = fit(names.len(), &matchups);
+    let unclear = neighbours(num_nets, &ratings)
+        .into_iter()
+        .filter(|&(a, b)| ratings.compare(a, b) == Gap::Unclear);
+    for (a, b) in unclear {
+        println!(
+            "{} and {} still overlap, but have played all openings",
+            names[a], names[b]
+        );
+    }
+    println!("done: no neighbours are left that more games could separate");
     if !unsaved.is_empty() {
         if let Err(e) = append(&games_path, &unsaved) {
             fail(&format!("these games were not saved ({e}):\n{unsaved}"));
@@ -462,6 +478,49 @@ fn schedule(nets: &[usize], played: &[Matchup], ratings: &Ratings) -> Vec<(usize
     pairs
 }
 
+/// Neighbours in the ranking of the nets that are still in the folder, which are the first
+/// `num_present`.
+fn neighbours(num_present: usize, ratings: &Ratings) -> Vec<(usize, usize)> {
+    let mut order = ranking(ratings);
+    order.retain(|&net| net < num_present);
+    order.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// How many openings `a` and `b` have played against each other.
+fn openings_used(a: usize, b: usize, played: &[Matchup]) -> usize {
+    let both = |m: &&Matchup| (m.a, m.b) == (a, b) || (m.a, m.b) == (b, a);
+    played
+        .iter()
+        .filter(both)
+        .map(|m| m.games() as usize)
+        .sum::<usize>()
+        .div_ceil(2)
+}
+
+/// The matchups of the next round: `schedule` until every net has played, then only the neighbours
+/// in the ranking that still overlap. Empty when nothing is left to find out.
+fn next_round(
+    num_present: usize,
+    played: &[Matchup],
+    ratings: &Ratings,
+    num_openings: usize,
+) -> Vec<(usize, usize)> {
+    let mut has_played = vec![false; ratings.elo.len()];
+    for m in played {
+        has_played[m.a] = true;
+        has_played[m.b] = true;
+    }
+    let mut pairs = if has_played[..num_present].iter().all(|&played| played) {
+        let mut overlapping = neighbours(num_present, ratings);
+        overlapping.retain(|&(a, b)| ratings.compare(a, b) == Gap::Unclear);
+        overlapping
+    } else {
+        schedule(&(0..num_present).collect::<Vec<_>>(), played, ratings)
+    };
+    pairs.retain(|&(a, b)| openings_used(a, b, played) < num_openings);
+    pairs
+}
+
 /// Net indices, best first.
 fn ranking(ratings: &Ratings) -> Vec<usize> {
     let mut order: Vec<usize> = (0..ratings.elo.len()).collect();
@@ -605,7 +664,38 @@ fn number_order(name: &str) -> Vec<(u64, String)> {
     key
 }
 
+/// What the games say about two nets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gap {
+    /// One is stronger.
+    Clear,
+    /// They are less than `MIN_ELO_GAP` apart.
+    Small,
+    /// Their ratings overlap.
+    Unclear,
+}
+
 impl Ratings {
+    fn compare(&self, i: usize, j: usize) -> Gap {
+        let gap = (self.elo[i] - self.elo[j]).abs();
+        if gap > self.margin_when_repeated(i, j) {
+            Gap::Clear
+        } else if gap + self.margin(i, j) < MIN_ELO_GAP {
+            Gap::Small
+        } else {
+            Gap::Unclear
+        }
+    }
+
+    /// Like `margin`, but right 95% of the time however often one looks. Playing until the gap
+    /// exceeds `margin` would find a stronger net between equal ones sooner or later. (Confidence
+    /// sequence by Robbins' normal mixture.)
+    fn margin_when_repeated(&self, i: usize, j: usize) -> f64 {
+        let variance = (self.margin(i, j) / 1.96).powi(2);
+        let ratio = TYPICAL_ELO_GAP * TYPICAL_ELO_GAP / variance;
+        (variance * (1.0 + 1.0 / ratio) * (2.0 * (1.0 / 0.05f64).ln() + ratio.ln_1p())).sqrt()
+    }
+
     /// The Elo difference between two nets is known to within +/- this (95%).
     fn margin(&self, i: usize, j: usize) -> f64 {
         let c = &self.covariance;
@@ -630,8 +720,8 @@ struct Row {
     margin: f64,
     games: u32,
     score: f64,
-    /// Whether the games show (95%) that this net is stronger than the next one.
-    clearly_above_next: Option<bool>,
+    /// Whether this net is clearly stronger than the next one.
+    above_next: Option<Gap>,
 }
 
 /// Every net that has played, best first. The first `num_present` nets are still in the folder.
@@ -663,9 +753,7 @@ fn rows(matchups: &[Matchup], ratings: &Ratings, num_present: usize) -> Vec<Row>
             margin: ratings.margin(best, net),
             games: games[net],
             score: scores[net] / games[net] as f64,
-            clearly_above_next: order
-                .get(i + 1)
-                .map(|&next| ratings.elo[net] - ratings.elo[next] > ratings.margin(net, next)),
+            above_next: order.get(i + 1).map(|&next| ratings.compare(net, next)),
         })
         .collect()
 }
@@ -687,10 +775,11 @@ fn ranking_table(
         "rank", "net", "elo", "+/- 95%", "games", "score"
     );
     for (i, row) in rows(matchups, ratings, num_present).iter().enumerate() {
-        let above = match row.clearly_above_next {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "",
+        let above = match row.above_next {
+            Some(Gap::Clear) => "yes".to_string(),
+            Some(Gap::Small) => format!("no, less than {MIN_ELO_GAP} apart"),
+            Some(Gap::Unclear) => "not yet".to_string(),
+            None => String::new(),
         };
         let line = format!(
             "{:>4}  {:<width$}  {:>7.0}  {:>8.0}  {:>6}  {:>5.1}%  {above}",
@@ -921,6 +1010,7 @@ fn search_settings() -> SearchSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::Rng;
     use tzrust::elo::elo_wld;
 
     fn matchup(a: usize, b: usize, wins: u32, losses: u32, draws: u32) -> Matchup {
@@ -1062,6 +1152,98 @@ mod tests {
         assert!(openings_per_matchup(3) * 2 * 3 >= GAMES_AT_ONCE);
     }
 
+    #[test]
+    fn plays_on_with_the_neighbours_that_overlap() {
+        // his run of 2026-12-29: 0, -48 and -57 Elo, 2052 games per pair
+        let played = [
+            matchup(0, 1, 700, 417, 935),
+            matchup(0, 2, 720, 395, 937),
+            matchup(1, 2, 560, 510, 982),
+        ];
+        let ratings = fit(3, &played);
+        assert_eq!(ratings.compare(0, 1), Gap::Clear);
+        assert_eq!(next_round(3, &played, &ratings, 34_700), [(1, 2)]);
+        // all openings played
+        assert!(next_round(3, &played, &ratings, 1026).is_empty());
+        // a new net first plays the usual matchups
+        assert!(next_round(4, &played, &fit(4, &played), 34_700).len() > 2);
+    }
+
+    #[test]
+    fn stops_when_all_neighbours_are_settled() {
+        let clear = [matchup(0, 1, 6000, 4000, 0), matchup(1, 2, 6000, 4000, 0)];
+        assert!(next_round(3, &clear, &fit(3, &clear), 34_700).is_empty());
+        // equal nets: a tie once the difference is surely below 5 Elo, not before
+        let few = [matchup(1, 0, 300, 300, 400)];
+        assert_eq!(fit(2, &few).compare(0, 1), Gap::Unclear);
+        let many = [matchup(1, 0, 9000, 9000, 12_000)];
+        assert_eq!(fit(2, &many).compare(0, 1), Gap::Small);
+        assert!(next_round(2, &many, &fit(2, &many), 34_700).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_net_between_two_others_does_not_count() {
+        // ranking 0, 2, 1, and 2 is gone and close to both
+        let played = [matchup(0, 1, 6000, 4000, 0), matchup(0, 2, 11, 10, 0)];
+        let ratings = fit(3, &played);
+        assert!(ratings.elo[2] > ratings.elo[1]);
+        assert_eq!(neighbours(2, &ratings), [(0, 1)]);
+        assert!(next_round(2, &played, &ratings, 34_700).is_empty());
+    }
+
+    #[test]
+    fn openings_are_counted_for_both_orders() {
+        let played = [
+            matchup(0, 1, 10, 5, 5),
+            matchup(1, 0, 20, 10, 10),
+            matchup(1, 2, 9, 0, 1),
+        ];
+        assert_eq!(openings_used(0, 1, &played), 30);
+        assert_eq!(openings_used(0, 2, &played), 0);
+    }
+
+    /// Plays rounds between nets `gap` Elo apart until they are settled; returns the final verdict
+    /// and whether the right net was ahead.
+    fn simulate(gap: f64, rng: &mut StdRng) -> (Gap, bool) {
+        let mut games = matchup(0, 1, 0, 0, 0);
+        loop {
+            // 40% draws
+            let score = 1.0 / (1.0 + 10f64.powf(-gap / 400.0));
+            for _ in 0..2048 {
+                let x: f64 = rng.gen();
+                if x < score - 0.2 {
+                    games.wins += 1;
+                } else if x < score + 0.2 {
+                    games.draws += 1;
+                } else {
+                    games.losses += 1;
+                }
+            }
+            let ratings = fit(2, &[games]);
+            let verdict = ratings.compare(0, 1);
+            if verdict != Gap::Unclear || games.games() > 69_000 {
+                return (verdict, ratings.elo[0] > ratings.elo[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_nets_are_rarely_called_different_and_real_gaps_are_found() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let equal: Vec<_> = (0..300).map(|_| simulate(0.0, &mut rng).0).collect();
+        let wrong = equal
+            .iter()
+            .filter(|&&verdict| verdict == Gap::Clear)
+            .count();
+        println!("equal nets called different: {wrong} of 300");
+        assert!(wrong <= 15, "{wrong}");
+        let right = (0..100)
+            .filter(|_| simulate(10.0, &mut rng) == (Gap::Clear, true))
+            .count();
+        println!("10 Elo found: {right} of 100");
+        assert!(right >= 95, "{right}");
+    }
+
     fn unrated(n: usize) -> Ratings {
         fit(n, &[])
     }
@@ -1153,9 +1335,9 @@ mod tests {
         assert_eq!((rows[0].elo, rows[0].margin), (0.0, 0.0));
         assert!(rows[1].elo < 0.0);
         assert!(close(rows[1].margin, ratings.margin(2, 1), 1e-9));
-        assert_eq!(rows[0].clearly_above_next, Some(false)); // 21-20
-        assert_eq!(rows[1].clearly_above_next, Some(true)); // 750-250
-        assert_eq!(rows[2].clearly_above_next, None);
+        assert_eq!(rows[0].above_next, Some(Gap::Unclear)); // 21-20
+        assert_eq!(rows[1].above_next, Some(Gap::Clear)); // 750-250
+        assert_eq!(rows[2].above_next, None);
         assert_eq!((rows[1].games, rows[2].games), (1041, 1000));
         assert!(close(rows[2].score, 0.25, 1e-9));
         assert_eq!(
