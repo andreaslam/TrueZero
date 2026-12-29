@@ -12,12 +12,15 @@ Every parameter is a constant below. Run from src/python:
     uv run python comparenets.py
 """
 
+import copy
 import hashlib
 import json
 import math
 import os
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -33,6 +36,10 @@ from lib.schedule import Schedule, WarmupSchedule
 from lib.util import DEVICE, PIN_MEMORY
 from paths import data_dir, data_path
 from trainonly import TRAIN_SETTINGS, CosineSchedule, list_data_files, params_finite
+
+# Harmless: flash attention never takes a mask, so the Chessformer uses PyTorch's
+# memory-efficient attention with or without it (sdp_utils.cpp, torch 2.4.1).
+warnings.filterwarnings("ignore", message=".*not compiled with flash attention")
 
 # --- data ---------------------------------------------------------------------------
 GAME_FOLDER = "python_client_games"
@@ -54,6 +61,8 @@ LR_FINAL = 1e-5  # cosine from the net's own peak
 class Candidate(NamedTuple):
     make: Callable[[], nn.Module]
     lr: float  # peak learning rate
+    # Positions per backward pass: the gradients of the pieces add up to the whole batch's.
+    # None = the whole batch at once, which a net with batch norm needs.
     train_piece: int | None = None
 
 
@@ -62,7 +71,8 @@ NETS = {
     BASELINE: Candidate(network.TrueNet, 1e-3),
     "ResNet + from-to head": Candidate(candidates.ResNetFromTo, 1e-3),
     # the paper's learning rate for this size and batch (arXiv 2605.19091, appendix A.2)
-    "Chessformer": Candidate(candidates.Chessformer, 5e-4),
+    # and pieces, because a whole batch of 2048 would need about 14 GB
+    "Chessformer": Candidate(candidates.Chessformer, 5e-4, train_piece=256),
 }
 
 # --- verdict ------------------------------------------------------------------------
@@ -73,6 +83,10 @@ EPSILON = 1e-9
 # --- speed test ---------------------------------------------------------------------
 SPEED_BATCH = 2048  # self-play batch, as main.rs
 SPEED_REPS = 40
+TRAIN_REPS = 3
+# Share of the free GPU memory that PyTorch may use. Without a limit, Windows moves what does
+# not fit to system RAM, and training becomes many times slower without an error.
+GPU_MEMORY_SHARE = 0.9
 
 
 def choose_files(folder):
@@ -212,12 +226,67 @@ def save_state(path, step, models, optimisers, history):
     write_atomically(path, lambda tmp: torch.save(state, tmp))
 
 
+def slice_batch(batch, start, end):
+    part = copy.copy(batch)
+    for key, value in vars(batch).items():
+        if isinstance(value, torch.Tensor):
+            setattr(part, key, value[start:end])
+    return part
+
+
 def train_step(batch, model, op, piece, log):
-    raise NotImplementedError
+    """The trainer's own step, with the batch in pieces of `piece` positions if it is set."""
+    size = len(batch)
+    if piece is None or piece >= size:
+        TRAIN_SETTINGS.train_step(batch, model, op, log)
+        return
+
+    model.train()
+    op.zero_grad(set_to_none=True)
+    for start in range(0, size, piece):
+        part = slice_batch(batch, start, start + piece)
+        loss = TRAIN_SETTINGS.evaluate_batch(model, part, "train", log)
+        # every loss is a mean over positions, so weight a piece by its share of them
+        (loss * len(part) / size).backward()
+    nn.utils.clip_grad_norm_(model.parameters(), max_norm=TRAIN_SETTINGS.clip_norm)
+    op.step()
+
+
+def limit_gpu_memory():
+    if DEVICE == "cuda":
+        free, total = torch.cuda.mem_get_info()
+        torch.cuda.set_per_process_memory_fraction(GPU_MEMORY_SHARE * free / total)
+        print(
+            f"[Memory] using at most {GPU_MEMORY_SHARE * free / 1e9:.1f} GB of the GPU's "
+            f"{total / 1e9:.1f} GB ({free / 1e9:.1f} GB free)"
+        )
+
+
+@contextmanager
+def must_fit(name):
+    try:
+        yield
+    except RuntimeError as e:
+        if "out of memory" not in str(e):
+            raise
+        raise SystemExit(
+            f"[Error] {name} does not fit in the free GPU memory. Close other programs that "
+            f"use the GPU, then start again.\n{e}"
+        ) from e
 
 
 def expected_hours(speed, positions):
-    raise NotImplementedError
+    """Training time of all nets and seeds, without the evaluations."""
+    samples = len(SEEDS) * total_steps_for(positions) * BATCH_SIZE
+    return samples * sum(1 / s["train_samples_per_s"] for s in speed.values()) / 3600
+
+
+def make_net(name, seed):
+    candidate = NETS[name]
+    torch.manual_seed(seed)
+    model = torch.jit.script(candidate.make().to(DEVICE))
+    op = optim.AdamW(model.parameters(), lr=candidate.lr, weight_decay=WEIGHT_DECAY)
+    return model, op
 
 
 def train_seed(seed, data, folder):
@@ -225,11 +294,7 @@ def train_seed(seed, data, folder):
     total_steps = total_steps_for(len(data.train.positions))
     models, optimisers, schedules = {}, {}, {}
     for name, candidate in NETS.items():
-        torch.manual_seed(seed)
-        models[name] = torch.jit.script(candidate.make().to(DEVICE))
-        optimisers[name] = optim.AdamW(
-            models[name].parameters(), lr=candidate.lr, weight_decay=WEIGHT_DECAY
-        )
+        models[name], optimisers[name] = make_net(name, seed)
         schedules[name] = make_schedule(candidate.lr, total_steps)
     history = {name: [] for name in NETS}
     first_step = 0
@@ -259,7 +324,9 @@ def train_seed(seed, data, folder):
             for name, model in models.items():
                 for group in optimisers[name].param_groups:
                     group["lr"] = schedules[name](step)
-                TRAIN_SETTINGS.train_step(batch, model, optimisers[name], no_log)
+                with must_fit(name):
+                    piece = NETS[name].train_piece
+                    train_step(batch, model, optimisers[name], piece, no_log)
 
             if done % EVAL_EVERY and done != total_steps:
                 continue
@@ -298,45 +365,51 @@ def synchronise():
         torch.cuda.synchronize()
 
 
-def measure_speed():
+def measure_speed(data):
     """Self-play evals/s (half precision, as main runs it) and training samples/s of each net.
 
-    Runs first, so a net that does not fit in GPU memory stops the script within a minute.
+    Runs first, with every net and optimiser loaded as in training, so a net that does not fit
+    in GPU memory stops the script within minutes.
     """
+    nets = {name: make_net(name, seed=0) for name in NETS}
+    batch = data.train_batch(seed=0, step=0)
+    no_log = Metrics()
+    for name, (model, op) in nets.items():  # the first steps compile and allocate
+        with must_fit(name):
+            for _ in range(TRAIN_REPS):
+                train_step(batch, model, op, NETS[name].train_piece, no_log)
+
     speed = {}
-    for name, candidate in NETS.items():
-        model = torch.jit.script(candidate.make().to(DEVICE)).eval()
-        x = torch.rand(SPEED_BATCH, 21, 8, 8, device=DEVICE)
-        with (
-            torch.no_grad(),
-            torch.autocast("cuda", torch.float16, enabled=DEVICE == "cuda"),
-        ):
-            for _ in range(10):
-                model(x)
+    for name, (model, op) in nets.items():
+        if DEVICE == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        with must_fit(name):
             synchronise()
             start = time.perf_counter()
-            for _ in range(SPEED_REPS):
-                model(x)
+            for _ in range(TRAIN_REPS):
+                train_step(batch, model, op, NETS[name].train_piece, no_log)
             synchronise()
-        evals = SPEED_BATCH * SPEED_REPS / (time.perf_counter() - start)
+            samples = len(batch) * TRAIN_REPS / (time.perf_counter() - start)
 
-        model.train()
-        op = optim.AdamW(model.parameters(), lr=candidate.lr)
-        x = torch.rand(BATCH_SIZE, 21, 8, 8, device=DEVICE)
-        for i in range(6):
-            if i == 3:  # the first steps compile and allocate
+            model.eval()
+            x = torch.rand(SPEED_BATCH, 21, 8, 8, device=DEVICE)
+            with (
+                torch.no_grad(),
+                torch.autocast("cuda", torch.float16, enabled=DEVICE == "cuda"),
+            ):
+                for _ in range(10):
+                    model(x)
                 synchronise()
                 start = time.perf_counter()
-            value, policy = model(x)
-            op.zero_grad(set_to_none=True)
-            (value.square().mean() + policy.square().mean()).backward()
-            op.step()
-        synchronise()
-        samples = BATCH_SIZE * 3 / (time.perf_counter() - start)
+                for _ in range(SPEED_REPS):
+                    model(x)
+                synchronise()
+            evals = SPEED_BATCH * SPEED_REPS / (time.perf_counter() - start)
         speed[name] = {"evals_per_s": evals, "train_samples_per_s": samples}
-        print(f"[Speed] {name:24s} {evals:9,.0f} evals/s  {samples:8,.0f} trained/s")
-    if DEVICE == "cuda":
-        torch.cuda.empty_cache()
+        line = f"[Speed] {name:24s} {evals:9,.0f} evals/s  {samples:8,.0f} trained/s"
+        if DEVICE == "cuda":
+            line += f"  peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB"
+        print(line)
     return speed
 
 
@@ -378,6 +451,13 @@ def shapes_hash(net):
 
 def load_plan(folder, games):
     """The settings and games of this comparison, fixed at its first start."""
+    made = {name: candidate.make() for name, candidate in NETS.items()}
+    for name, net in made.items():
+        has_batch_norm = any(isinstance(m, nn.BatchNorm2d) for m in net.modules())
+        if has_batch_norm and NETS[name].train_piece is not None:
+            raise SystemExit(
+                f"[Error] {name} has batch norm, so train_piece would change its training."
+            )
     settings = {
         "max_positions": MAX_POSITIONS,
         "test_fraction": TEST_FRACTION,
@@ -395,7 +475,7 @@ def load_plan(folder, games):
             if isinstance(value, (bool, int, float))
         },
         "nets": {
-            name: {"lr": candidate.lr, "shapes": shapes_hash(candidate.make())}
+            name: {"lr": candidate.lr, "shapes": shapes_hash(made[name])}
             for name, candidate in NETS.items()
         },
     }
@@ -437,6 +517,7 @@ def main():
             "[Warning] no GPU found: this will be very slow, and the speeds mean nothing."
         )
 
+    limit_gpu_memory()
     data = GameData(load_plan(folder, data_path(GAME_FOLDER)))
     try:
         print(
@@ -449,8 +530,12 @@ def main():
             with open(results_path) as f:
                 results = json.load(f)
         if results["speed"] is None:
-            results["speed"] = measure_speed()
+            results["speed"] = measure_speed(data)
             write_json(results_path, results)
+            hours = expected_hours(results["speed"], len(data.train.positions))
+            print(f"[Speed] about {hours:.1f} h of training for {len(SEEDS)} seed(s)")
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
 
         for seed in SEEDS:
             if str(seed) in results["seeds"]:
