@@ -140,6 +140,19 @@ class TrainHeadTests(SwitchCase):
             ["from_to.pt", f"tz_{GEN}.pt"],
         )
 
+    def test_a_second_training_keeps_the_first_net_and_its_ranking(self):
+        # folderenginetest keeps its games by file name, so a changed net needs its own folder
+        trainhead.main()
+        with open(self.path(f"experiment_nets/head/tz_{GEN}/results.csv"), "w") as f:
+            f.write("games")
+        first = self.files(f"experiment_nets/head/tz_{GEN}")
+        trainhead.main()
+        self.assertEqual(first, self.files(f"experiment_nets/head/tz_{GEN}"))
+        self.assertEqual(
+            sorted(os.listdir(self.path(f"experiment_nets/head/tz_{GEN}_2"))),
+            ["from_to.pt", f"tz_{GEN}.pt"],
+        )
+
     def test_the_head_learns(self):
         self.patch(trainhead, "STEPS", 400)
         self.patch(trainhead, "EVAL_EVERY", 400)
@@ -251,6 +264,26 @@ class SwitchTests(SwitchCase):
         self.assertEqual(self.resume()[0], GEN)
         switchhead.main([])  # and the switch can be made again
         self.assertEqual(self.resume()[0], GEN + 1)
+
+    def test_back_deletes_nothing_when_its_last_step_failed_before(self):
+        before = [self.files(f) for f in ("nets", "hidden")]
+        switchhead.main([])
+        switched = self.files("nets")[f"nets{os.sep}tz_{GEN + 1}.pt"]
+        locked = PermissionError("a window is open in that folder")
+        with mock.patch.object(switchhead.os, "rename", side_effect=locked):
+            with self.assertRaisesRegex(SystemExit, "is back at tz_7"):
+                switchhead.main(["back"])
+        self.assertEqual(before, [self.files(f) for f in ("nets", "hidden")])
+
+        for name in (f"nets/tz_{GEN + 1}.pt", "hidden/trainer_state.pt"):
+            with open(self.path(name), "wb") as f:
+                f.write(b"trained since " + name.encode())
+        switchhead.main(["back"])
+        self.assertEqual(before, [self.files(f) for f in ("nets", "hidden")])
+        kept = self.files("runs").values()
+        self.assertIn(switched, kept)
+        self.assertIn(b"trained since nets/tz_8.pt", kept)
+        self.assertIn(b"trained since hidden/trainer_state.pt", kept)
 
     def test_back_without_a_switch_is_refused(self):
         before = [self.files(f) for f in ("nets", "hidden")]
