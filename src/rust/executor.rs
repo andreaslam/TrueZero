@@ -272,22 +272,29 @@ fn set_autocast(on: bool) -> bool {
     true
 }
 
-/// Evaluates a batch, in half precision (autocast) if asked. Only CUDA networks run in half
-/// precision; every other device goes through `eval_state`.
+/// Evaluates a batch, in half precision if asked: with autocast on CUDA, and with the network's
+/// half-precision copy (`Net::has_half`) on MPS. The CPU always runs in full precision.
 pub fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
     match net.device {
         Device::Cuda(_) => {
             set_autocast(half);
             eval_state_on_device(input, net)
         }
+        Device::Mps if half => eval_state(input.to_kind(Kind::Half), net),
         _ => eval_state(input, net),
     }
 }
 
-/// Whether to run `net` in half precision: on CUDA, if it gives the same answers as full precision
-/// on `inputs`, a real batch. Decided again for every network, since a later one may overflow.
+/// Whether to run `net` in half precision: if the device and the network can, and it gives the same
+/// answers as full precision on `inputs`, a real batch. Decided again for every network, since a
+/// later one may overflow.
 pub fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[Vec<f32>]) -> bool {
-    if !matches!(net.device, Device::Cuda(_)) {
+    let supported = match net.device {
+        Device::Cuda(_) => true,
+        Device::Mps => net.has_half(),
+        _ => false,
+    };
+    if !supported {
         return false;
     }
     let n = inputs.len();
@@ -614,11 +621,58 @@ pub fn executor_static(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_batch, collect_rest, output_difference, set_autocast};
+    use super::{
+        collect_batch, collect_rest, evaluate, half_precision_is_safe, output_difference,
+        set_autocast, BatchBuffers, INPUT_LEN,
+    };
+    use crate::mcts_trainer::Net;
     use std::{
         thread,
         time::{Duration, Instant},
     };
+    use tch::{utils::has_mps, CModule, Device, Kind};
+
+    fn fixture_net(name: &str, device: Device) -> Net {
+        let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let net = CModule::load_on_device(path, device).unwrap();
+        Net { net, device }
+    }
+
+    /// Kind of the outputs of `net` for three positions, evaluated in half precision if asked.
+    fn output_kind(net: &Net, half: bool) -> Kind {
+        let mut buffers = BatchBuffers::new(4, net.device);
+        let input = buffers.fill_input(&vec![vec![1.0; INPUT_LEN]; 3]);
+        let (value, policy) = evaluate(input, net, half).unwrap();
+        assert_eq!((value.size()[0], policy.size()[0]), (3, 3));
+        assert_eq!(value.kind(), policy.kind());
+        value.kind()
+    }
+
+    fn is_safe(net: &Net, input: f32) -> bool {
+        let mut buffers = BatchBuffers::new(4, net.device);
+        half_precision_is_safe(net, &mut buffers, &vec![vec![input; INPUT_LEN]; 3])
+    }
+
+    #[test]
+    fn mps_runs_in_half_precision_when_the_net_can_and_it_is_safe() {
+        if !has_mps() {
+            return;
+        }
+        let net = fixture_net("half_net.ts", Device::Mps);
+        assert_eq!(output_kind(&net, true), Kind::Half);
+        assert_eq!(output_kind(&net, false), Kind::Float);
+        assert!(is_safe(&net, 1.0));
+        assert!(!is_safe(&net, 100.0), "overflows in half precision");
+        // a net without a half-precision copy, such as nets/tz_N.pt
+        assert!(!is_safe(&fixture_net("echo_net.ts", Device::Mps), 1.0));
+    }
+
+    #[test]
+    fn cpu_stays_in_full_precision() {
+        let net = fixture_net("half_net.ts", Device::Cpu);
+        assert_eq!(output_kind(&net, true), Kind::Float);
+        assert!(!is_safe(&net, 1.0));
+    }
 
     #[test]
     fn takes_every_queued_request_in_order() {
