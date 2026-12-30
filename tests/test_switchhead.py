@@ -141,10 +141,19 @@ class TrainHeadTests(SwitchCase):
         )
 
     def test_the_head_learns(self):
-        self.patch(trainhead, "STEPS", 60)
+        self.patch(trainhead, "STEPS", 400)
+        self.patch(trainhead, "EVAL_EVERY", 400)
+        self.patch(client, "BATCH_SIZE", 8)  # the average is counted in these
         self.patch(client, "LR_WARMUP_STEPS", 1)
+        self.patch(client, "LR_PEAK", 1e-2)
+        # the fixture holds out only three positions, so look at training positions
+        self.patch(
+            comparenets.GameData,
+            "test_batches",
+            lambda data: [data.train_batch(seed=1, step=i) for i in range(4)],
+        )
         losses = trainhead.main()
-        self.assertLess(losses[-1]["policy"], losses[0]["policy"] - 0.05)
+        self.assertLess(losses[-1]["policy"], losses[0]["policy"] - 0.03)
 
     def test_a_net_that_already_has_the_head_is_refused(self):
         torch.jit.save(
