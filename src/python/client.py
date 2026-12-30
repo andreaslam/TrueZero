@@ -137,9 +137,10 @@ def has_half(self) -> bool:
 """
 
 
-def with_half_precision(plain, device):
+def with_half_precision(plain):
     """The net `plain` (bytes) and its half-precision copy as one net, with BatchNorm folded."""
-    full, half = (torch.jit.load(io.BytesIO(plain), map_location=device).eval() for _ in range(2))
+    # on the CPU: freezing reads many weights, and on MPS each read waits for self-play's batches
+    full, half = (torch.jit.load(io.BytesIO(plain), map_location="cpu").eval() for _ in range(2))
     # torch.jit.script would number the class name differently each time, and the server recognises a
     # net that is sent again by its bytes. A compilation unit of its own keeps the name fixed.
     both = torch._C.ScriptModule("WithHalfPrecision", torch._C.CompilationUnit(), False)
@@ -156,10 +157,11 @@ def add_half_precision(folded, plain, x, expected):
     if that does not give the `expected` outputs for `x`."""
     try:
         buffer = io.BytesIO()
-        torch.jit.save(with_half_precision(plain, x.device), buffer)
+        torch.jit.save(with_half_precision(plain), buffer)
         both = torch.jit.load(io.BytesIO(buffer.getvalue()), map_location=x.device)
         for half in (False, True):
-            difference = (decoded_outputs(both, x, half) - expected).abs().max().item()
+            with torch.jit.optimized_execution(False):  # optimizing takes longer than this one run
+                difference = (decoded_outputs(both, x, half) - expected).abs().max().item()
             if not difference <= FOLD_TOLERANCE:  # also when it is NaN
                 raise RuntimeError(f"its outputs differ by {difference:.2g}")
     except Exception as e:
