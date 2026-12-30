@@ -130,6 +130,7 @@ class HalfPrecisionTests(unittest.TestCase):
     def test_input_type_selects_the_precision(self):
         sent = self.sent()
         self.assertTrue(sent.has_half())
+        self.assertEqual(norms(sent), 2 * 3, "both copies are folded")
         self.assertEqual(list(sent.parameters()), [], "main tells a folded net by this")
         self.assert_full_precision_answers(sent)
         with torch.no_grad():
