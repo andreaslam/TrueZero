@@ -89,11 +89,12 @@ TRAIN_REPS = 3
 GPU_MEMORY_SHARE = 0.9
 
 
-def choose_files(folder):
-    """The newest usable data files that hold MAX_POSITIONS positions, oldest first."""
+def choose_files(folder, wanted=None):
+    """The newest usable data files that hold `wanted` positions, oldest first."""
+    wanted = MAX_POSITIONS if wanted is None else wanted
     chosen, positions = [], 0
     for path in reversed(list_data_files(folder)):
-        if positions >= MAX_POSITIONS:
+        if positions >= wanted:
             break
         try:
             file = DataFile.open(TRAIN_SETTINGS.game, path)
