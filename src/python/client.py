@@ -111,7 +111,10 @@ def sample_positions(n, device):
 
 
 def decoded_outputs(model, x, half):
-    """The outputs as the search reads them, in half precision (CUDA only) if asked."""
+    """The outputs as the search reads them, in half precision (CUDA and MPS only) if asked."""
+    if half and x.device.type == "mps":
+        x = x.half()  # selects the half-precision copy, see WITH_HALF_PRECISION
+        half = False
     with torch.no_grad(), torch.autocast("cuda", torch.float16, enabled=half):
         value, policy = model(x)
     value, policy = value.float(), policy.float()
@@ -120,12 +123,58 @@ def decoded_outputs(model, x, half):
     )
 
 
+# A net and its half-precision copy; the type of the input selects one. MPS needs this because the
+# data generators can only turn on autocast for CUDA, and cannot convert a folded net, whose weights
+# are constants. They only use half precision on MPS if the net has the method `has_half`.
+WITH_HALF_PRECISION = """
+def forward(self, x):
+    if x.dtype == torch.float16:
+        return self.half_net(x)
+    return self.full_net(x)
+
+def has_half(self) -> bool:
+    return True
+"""
+
+
+def with_half_precision(plain, device):
+    """The net `plain` (bytes) and its half-precision copy as one net, with BatchNorm folded."""
+    full, half = (torch.jit.load(io.BytesIO(plain), map_location=device).eval() for _ in range(2))
+    # torch.jit.script would number the class name differently each time, and the server recognises a
+    # net that is sent again by its bytes. A compilation unit of its own keeps the name fixed.
+    both = torch._C.ScriptModule("WithHalfPrecision", torch._C.CompilationUnit(), False)
+    both._register_attribute("training", torch._C.BoolType.get(), False)
+    for name, net in (("full_net", full._c), ("half_net", half.half()._c)):
+        both._register_attribute(name, net._type(), net)
+    both = torch.jit._recursive.wrap_cpp_module(both)
+    both.define(WITH_HALF_PRECISION)
+    return torch.jit.freeze(both, preserved_attrs=["has_half"])
+
+
+def add_half_precision(folded, plain, x, expected):
+    """The net `plain` (bytes) with BatchNorm folded and a half-precision copy, or `folded` as it is
+    if that does not give the `expected` outputs for `x`."""
+    try:
+        buffer = io.BytesIO()
+        torch.jit.save(with_half_precision(plain, x.device), buffer)
+        both = torch.jit.load(io.BytesIO(buffer.getvalue()), map_location=x.device)
+        for half in (False, True):
+            difference = (decoded_outputs(both, x, half) - expected).abs().max().item()
+            if not difference <= FOLD_TOLERANCE:  # also when it is NaN
+                raise RuntimeError(f"its outputs differ by {difference:.2g}")
+    except Exception as e:
+        print(f"[Warning] sending the net without half precision: {e!r}")
+        return folded
+    print(f"[Training] half precision added for self-play (largest output difference {difference:.1e})")
+    return buffer.getvalue()
+
+
 def serialise_net_for_play(model):
     """The net as bytes for the data generators, with BatchNorm folded into the convolutions.
 
     The GPU then skips about half of the BatchNorm steps. This works on a copy: `model` keeps its
     BatchNorm. The bytes are loaded again and compared with `model`; if anything is wrong, the net is
-    sent as it is.
+    sent as it is. On MPS a half-precision copy is added.
     """
     plain = serialise_net(model)
     try:
@@ -145,6 +194,8 @@ def serialise_net_for_play(model):
         print(f"[Warning] sending the net without folding BatchNorm: {e!r}")
         return plain
     print(f"[Training] BatchNorm folded for self-play (largest output difference {difference:.1e})")
+    if device.type == "mps":
+        return add_half_precision(buffer.getvalue(), plain, x, expected)
     return buffer.getvalue()
 
 

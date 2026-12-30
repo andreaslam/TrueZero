@@ -272,22 +272,29 @@ fn set_autocast(on: bool) -> bool {
     true
 }
 
-/// Evaluates a batch, in half precision (autocast) if asked. Only CUDA networks run in half
-/// precision; every other device goes through `eval_state`.
+/// Evaluates a batch, in half precision if asked: with autocast on CUDA, and with the network's
+/// half-precision copy (`Net::has_half`) on MPS. The CPU always runs in full precision.
 pub fn evaluate(input: Tensor, net: &Net, half: bool) -> anyhow::Result<(Tensor, Tensor)> {
     match net.device {
         Device::Cuda(_) => {
             set_autocast(half);
             eval_state_on_device(input, net)
         }
+        Device::Mps if half => eval_state(input.to_kind(Kind::Half), net),
         _ => eval_state(input, net),
     }
 }
 
-/// Whether to run `net` in half precision: on CUDA, if it gives the same answers as full precision
-/// on `inputs`, a real batch. Decided again for every network, since a later one may overflow.
+/// Whether to run `net` in half precision: if the device and the network can, and it gives the same
+/// answers as full precision on `inputs`, a real batch. Decided again for every network, since a
+/// later one may overflow.
 pub fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[Vec<f32>]) -> bool {
-    if !matches!(net.device, Device::Cuda(_)) {
+    let supported = match net.device {
+        Device::Cuda(_) => true,
+        Device::Mps => net.has_half(),
+        _ => false,
+    };
+    if !supported {
         return false;
     }
     let n = inputs.len();

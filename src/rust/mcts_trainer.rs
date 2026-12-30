@@ -114,6 +114,11 @@ impl Net {
     pub fn batch_norm_folded(&self) -> bool {
         self.net.named_parameters().is_ok_and(|p| p.is_empty())
     }
+    /// Whether the net holds a half-precision copy of itself, which half-precision input selects
+    /// (`with_half_precision` in client.py).
+    pub fn has_half(&self) -> bool {
+        self.net.method_is::<tch::IValue>("has_half", &[]).is_ok()
+    }
     fn device_for(id: Option<usize>) -> Device {
         let Some(id) = id else {
             return requested_device(None);
