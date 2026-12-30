@@ -1,4 +1,4 @@
-"""Candidate networks for comparenets.py. Nothing in the live run uses them.
+"""Candidate networks for comparenets.py. The live run uses one only after switchhead.py.
 
 Each takes the 21x8x8 input and returns (value (b, 5), policy (b, 1880)), like network.TrueNet.
 """
@@ -72,6 +72,23 @@ class ResNetFromTo(network.TrueNet):
             x = block(x)
         x = self.backBoneNorm(x)
         return self.valueHead(x), self.policyHead(x)
+
+
+def with_from_to_head(old):
+    """A ResNetFromTo with the weights of `old`, a TrueNet's state_dict, and a new policy head."""
+    if "policyHead.from_to.weight" in old:
+        raise SystemExit("[Error] this net already has the from-to head.")
+    hidden = old["backBoneNorm.weight"].shape[0]
+    blocks = sum(key.endswith(".conv1.weight") for key in old)
+    net = ResNetFromTo(blocks, hidden)
+    kept = {
+        key: value
+        for key, value in old.items()
+        if not key.startswith("policyHead.") and key != "flat_to_conv"
+    }
+    head = {f"policyHead.{k}": v for k, v in net.policyHead.state_dict().items()}
+    net.load_state_dict({**kept, **head})
+    return net
 
 
 class GeometricAttentionBias(nn.Module):
