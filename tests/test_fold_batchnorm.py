@@ -109,5 +109,58 @@ class FoldBatchNormTests(unittest.TestCase):
         self.assert_same_outputs(self.net, sent)
 
 
+@unittest.skipUnless(torch.backends.mps.is_available(), "needs an MPS device")
+class HalfPrecisionTests(unittest.TestCase):
+    """On MPS the sent net also holds a half-precision copy, which half-precision input selects."""
+
+    def setUp(self):
+        self.net = trained_like_net().to("mps")
+        self.x = client.sample_positions(64, "mps")
+
+    def sent(self):
+        data = client.serialise_net_for_play(self.net)
+        return torch.jit.load(io.BytesIO(data), map_location="mps")
+
+    def assert_full_precision_answers(self, sent):
+        with torch.no_grad():
+            for ours, theirs in zip(sent(self.x), self.net(self.x)):
+                self.assertEqual(ours.dtype, torch.float32)
+                torch.testing.assert_close(ours, theirs, atol=1e-4, rtol=1e-4)
+
+    def test_input_type_selects_the_precision(self):
+        sent = self.sent()
+        self.assertTrue(sent.has_half())
+        self.assertEqual(list(sent.parameters()), [], "main tells a folded net by this")
+        self.assert_full_precision_answers(sent)
+        with torch.no_grad():
+            half = sent(self.x.half())
+        self.assertEqual({out.dtype for out in half}, {torch.float16})
+        expected = client.decoded_outputs(self.net, self.x, half=False)
+        value, policy = (out.float() for out in half)
+        decoded = torch.cat(
+            [value[:, :1].tanh(), value[:, 1:4].softmax(1), value[:, 4:] / 100, policy.softmax(1)], 1
+        )
+        self.assertLess((decoded - expected).abs().max().item(), client.FOLD_TOLERANCE)
+
+    def test_a_net_that_overflows_in_half_precision_is_sent_without_it(self):
+        with torch.no_grad():
+            # cancels out in full precision, but is infinite in half precision
+            norm = next(m for m in self.net.modules() if m.original_name == "BatchNorm2d")
+            norm.weight.mul_(1e6)
+            norm.running_var.mul_(1e12)
+        sent = self.sent()
+        self.assertFalse(hasattr(sent, "has_half"))
+        self.assertEqual(norms(sent), 3, "still folded")
+        self.assert_full_precision_answers(sent)
+
+    def test_the_trainers_net_stays_in_full_precision(self):
+        self.sent()
+        self.assertEqual({p.dtype for p in self.net.parameters()}, {torch.float32})
+
+    def test_same_net_gives_the_same_bytes(self):
+        first = client.serialise_net_for_play(self.net)
+        self.assertEqual(first, client.serialise_net_for_play(self.net))
+
+
 if __name__ == "__main__":
     unittest.main()

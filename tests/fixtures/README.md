@@ -13,3 +13,7 @@ the net policy is uniform, and the zero/net values are constants.
 The games cover a decisive game from each side's first move, en passant with and without an
 adjacent capturing pawn, castling on both sides, one-sided castling rights, under- and
 queen promotion, repetitions and games cut off before the end.
+
+`half_net.ts` is a TorchScript network without weights that says it can run in half precision
+(`has_half`). Its value output is `1000 * x[:, :5]` of the flattened input and its policy output is
+`x[:, 5:15]`, so an input of 1 is safe in half precision and an input of 100 overflows.

@@ -614,11 +614,58 @@ pub fn executor_static(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_batch, collect_rest, output_difference, set_autocast};
+    use super::{
+        collect_batch, collect_rest, evaluate, half_precision_is_safe, output_difference,
+        set_autocast, BatchBuffers, INPUT_LEN,
+    };
+    use crate::mcts_trainer::Net;
     use std::{
         thread,
         time::{Duration, Instant},
     };
+    use tch::{utils::has_mps, CModule, Device, Kind};
+
+    fn fixture_net(name: &str, device: Device) -> Net {
+        let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let net = CModule::load_on_device(path, device).unwrap();
+        Net { net, device }
+    }
+
+    /// Kind of the outputs of `net` for three positions, evaluated in half precision if asked.
+    fn output_kind(net: &Net, half: bool) -> Kind {
+        let mut buffers = BatchBuffers::new(4, net.device);
+        let input = buffers.fill_input(&vec![vec![1.0; INPUT_LEN]; 3]);
+        let (value, policy) = evaluate(input, net, half).unwrap();
+        assert_eq!((value.size()[0], policy.size()[0]), (3, 3));
+        assert_eq!(value.kind(), policy.kind());
+        value.kind()
+    }
+
+    fn is_safe(net: &Net, input: f32) -> bool {
+        let mut buffers = BatchBuffers::new(4, net.device);
+        half_precision_is_safe(net, &mut buffers, &vec![vec![input; INPUT_LEN]; 3])
+    }
+
+    #[test]
+    fn mps_runs_in_half_precision_when_the_net_can_and_it_is_safe() {
+        if !has_mps() {
+            return;
+        }
+        let net = fixture_net("half_net.ts", Device::Mps);
+        assert_eq!(output_kind(&net, true), Kind::Half);
+        assert_eq!(output_kind(&net, false), Kind::Float);
+        assert!(is_safe(&net, 1.0));
+        assert!(!is_safe(&net, 100.0), "overflows in half precision");
+        // a net without a half-precision copy, such as nets/tz_N.pt
+        assert!(!is_safe(&fixture_net("echo_net.ts", Device::Mps), 1.0));
+    }
+
+    #[test]
+    fn cpu_stays_in_full_precision() {
+        let net = fixture_net("half_net.ts", Device::Cpu);
+        assert_eq!(output_kind(&net, true), Kind::Float);
+        assert!(!is_safe(&net, 1.0));
+    }
 
     #[test]
     fn takes_every_queued_request_in_order() {
