@@ -26,7 +26,7 @@ from candidates import with_from_to_head
 from comparenets import evaluate, write_atomically
 from lib.util import DEVICE
 from paths import data_dir, data_path
-from trainhead import HEAD_FILE, newest_net, open_games
+from trainhead import HEAD_FILE, new_folder, newest_net, open_games
 
 BACKUP = "runs/before_from_to_head"
 UNDONE = "runs/from_to_head_undone"
@@ -132,7 +132,8 @@ def switch():
             "[Error] could not write the trainer state. Run `switchhead.py back`."
         )
     print(
-        f"[Switch] done: tz_{new_gen} is tz_{gen} with the from-to head. Start client.py now. "
+        f"[Switch] done: tz_{new_gen} is the trainer's latest weight average with the from-to "
+        "head. Start client.py now. "
         "It must print 'Resumed training weights and optimiser'."
     )
 
@@ -145,16 +146,14 @@ def back():
     old_name = next(n for n in os.listdir(backup) if re.fullmatch(r"tz_\d+\.pt", n))
     gen = int(re.findall(r"\d+", old_name)[0])
 
-    later = os.path.join(backup, "after_the_switch")
-    os.makedirs(later, exist_ok=True)
+    later = data_dir(new_folder(f"{BACKUP}/after_the_switch"))
     nets = data_path("nets")
     for name in os.listdir(nets):
         match = re.fullmatch(r"tz_(\d+)\.pt", name)
         if match and int(match.group(1)) > gen:
             os.replace(os.path.join(nets, name), os.path.join(later, name))
-    kept_state = os.path.join(later, state_name)
-    if os.path.exists(client.TRAINER_STATE_PATH) and not os.path.exists(kept_state):
-        shutil.copy2(client.TRAINER_STATE_PATH, kept_state)
+    if os.path.exists(client.TRAINER_STATE_PATH):
+        shutil.copy2(client.TRAINER_STATE_PATH, os.path.join(later, state_name))
     if not os.path.exists(os.path.join(nets, old_name)):
         # copied elsewhere first: client.py would take nets/tz_N.pt.tmp for a net
         copy = shutil.copy2(os.path.join(backup, old_name), later)
@@ -164,10 +163,13 @@ def back():
         lambda tmp: shutil.copy2(os.path.join(backup, state_name), tmp),
     )
 
-    number = 1
-    while os.path.exists(data_path(f"{UNDONE}_{number}")):
-        number += 1
-    os.rename(backup, data_path(f"{UNDONE}_{number}"))
+    try:
+        os.rename(backup, data_path(new_folder(UNDONE)))
+    except OSError as e:
+        raise SystemExit(
+            f"[Error] the run is back at tz_{gen}, but {backup} could not be renamed: {e!r}. "
+            "Close every window in that folder and rename it by hand, then start client.py."
+        )
     print(f"[Switch] undone: the run is back at tz_{gen}. Start client.py now.")
 
 

@@ -8,7 +8,7 @@ head has learned from. Nothing in the run changes until switchhead.py.
 
     uv run python trainhead.py
 
-2. Rank the new net against the current one, from src/rust (N is printed by step 1):
+2. Rank the new net against the current one, from src/rust (step 1 prints the folder):
 
     cargo run --release --bin folderenginetest -- experiment_nets/head/tz_N
 
@@ -60,6 +60,14 @@ def newest_net():
     return max(gens), os.path.join(folder, f"tz_{max(gens)}.pt")
 
 
+def new_folder(rel):
+    """`rel`, or the first of rel_2, rel_3, ... that does not exist."""
+    free, number = rel, 2
+    while os.path.exists(data_path(free)):
+        free, number = f"{rel}_{number}", number + 1
+    return free
+
+
 def open_games(positions):
     folder = data_path(comparenets.GAME_FOLDER)
     files = comparenets.choose_files(folder, positions) if os.path.isdir(folder) else []
@@ -109,7 +117,9 @@ def main():
     if DEVICE != "cuda":
         print("[Warning] no GPU found: this will be very slow.")
     gen, path = newest_net()
-    folder = data_dir(f"{OUTPUT_FOLDER}/tz_{gen}")
+    # a new folder each time: folderenginetest keeps the games of a net by its file name
+    output = new_folder(f"{OUTPUT_FOLDER}/tz_{gen}")
+    folder = data_dir(output)
     old_path = os.path.join(folder, f"tz_{gen}.pt")
     shutil.copyfile(path, old_path)  # the run may delete its own copy meanwhile
     old = torch.jit.load(old_path, map_location=DEVICE).eval()
@@ -145,7 +155,7 @@ def main():
     print(
         f"[Head] held-out policy loss: current head {current['policy']:.4f}, from-to head "
         f"{losses[-1]['policy']:.4f}\nNext, from src/rust: cargo run --release --bin "
-        f"folderenginetest -- {OUTPUT_FOLDER}/tz_{gen}"
+        f"folderenginetest -- {output}"
     )
     return losses
 
