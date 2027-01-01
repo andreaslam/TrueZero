@@ -5,7 +5,10 @@ use crate::{
 use cozy_chess::Move;
 use flume::{Receiver, Sender, TryRecvError};
 use lru::LruCache;
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 pub async fn get_move(
     bs: BoardStack,
@@ -117,16 +120,31 @@ pub struct TimeLimit {
 
 /// Leaves a search gathers at once, at most, while its tree is small.
 const MIN_LEAVES: usize = 8;
-/// Above that, the leaves in flight stay below this share of the visits made.
-const VISITS_PER_LEAF: u32 = 4;
+/// Above that, one leaf in flight for every this many visits made.
+///
+/// Measured with the KZero net on 90 positions, 800 visits each, against a 1600-visit search: 1 in
+/// 16 chose moves as good as one leaf at a time in 48 steps instead of 800; 1 in 8, 1 in 4 and a
+/// fixed 64 or 256 chose worse ones.
+const VISITS_PER_LEAF: u32 = 16;
 
 /// Leaves to gather in the next step of a search with `visits` visits, up to `max`.
 ///
 /// Leaves in flight are chosen without knowing each other's values. A few hundred of them make no
 /// difference to a tree of thousands of visits, but would spread a small tree over bad moves. So
-/// the number grows with the tree, which still doubles the tree about every three steps.
+/// the number grows with the tree, which still doubles the tree about every 12 steps.
 pub fn leaves_in_flight(visits: u32, max: usize) -> usize {
     ((visits / VISITS_PER_LEAF) as usize).max(MIN_LEAVES).min(max)
+}
+
+/// Expected time of the next step with `leaves` leaves: the median of the last steps that used the
+/// network, so that one slow step does not end the search. `None` if there was none yet.
+fn expected_step(network_steps: &VecDeque<(Duration, usize)>, leaves: usize) -> Option<Duration> {
+    let mut times: Vec<Duration> = network_steps
+        .iter()
+        .map(|&(time, n)| time * leaves as u32 / n as u32)
+        .collect();
+    times.sort();
+    times.get(times.len() / 2).copied()
 }
 
 /// Whether the most visited move stays the most visited one even if all of the next `visits_left`
@@ -168,6 +186,8 @@ pub async fn get_move_timed(
     }
     let max_leaves = settings.batch_size.max(1);
     let max_visits = settings.max_nodes.map_or(u32::MAX, |n| n.min(u32::MAX as u128) as u32);
+    // the last steps that used the network, each with its number of leaves
+    let mut network_steps: VecDeque<(Duration, usize)> = VecDeque::new();
     let mut last_step = Duration::ZERO;
 
     // without one visit there is no move to play
@@ -181,11 +201,13 @@ pub async fn get_move_timed(
             if let Some(limit) = &limit {
                 // a step cannot be interrupted, so only start one that should end in time
                 let left = limit.budget.saturating_sub(limit.start.elapsed());
-                let next_step = last_step * leaves as u32 / tree.virtual_leaves as u32;
-                if left <= next_step {
+                let next_step = expected_step(&network_steps, leaves);
+                if left <= next_step.unwrap_or_default() {
                     break;
                 }
-                let steps_left = left.as_secs_f64() / last_step.as_secs_f64().max(1e-6);
+                // a step answered from the cache is much faster, so allow for more of those
+                let step = last_step.min(next_step.unwrap_or_default());
+                let steps_left = left.as_secs_f64() / step.as_secs_f64().max(1e-6);
                 let visits_left =
                     (steps_left.ceil() * max_leaves as f64).min((max_visits - visits) as f64);
                 let forced = tree.nodes[0].children.len() == 1;
@@ -196,8 +218,14 @@ pub async fn get_move_timed(
         }
         tree.virtual_leaves = leaves;
         let step_start = Instant::now();
-        tree.step(&tensor_exe_send, sw, 0, cache).await;
+        let stats = tree.step(&tensor_exe_send, sw, 0, cache).await;
         last_step = step_start.elapsed();
+        if stats.evaluated > 0 {
+            network_steps.push_back((last_step, leaves));
+            if network_steps.len() > 3 {
+                network_steps.pop_front();
+            }
+        }
     }
     search_result(tree)
 }

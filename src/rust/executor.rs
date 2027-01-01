@@ -30,8 +30,8 @@ pub struct Packet {
     pub job: Vec<f32>,
     pub resender: Sender<ReturnMessage>,
     pub id: String,
-    /// Whether more requests of the same search step follow at once.
-    pub more_coming: bool,
+    /// On the first request of a search step: how many requests the step sends. 0 on the others.
+    pub step_size: usize,
 }
 
 pub struct ExecutorPacket {
@@ -143,13 +143,15 @@ const MAX_GROUP_WAIT: Duration = Duration::from_millis(10);
 /// one timer tick on Windows.
 fn collect_group(receiver: &Receiver<Packet>, max_batch_size: usize) -> Option<Vec<Packet>> {
     let mut batch = collect_batch(receiver, max_batch_size)?;
+    // several games send at the same time, so count what their steps announced
+    let mut announced: usize = batch.iter().map(|packet| packet.step_size).sum();
     let mut last_arrival = Instant::now();
-    while batch.len() < max_batch_size
-        && batch.last().is_some_and(|packet| packet.more_coming)
+    while batch.len() < max_batch_size.min(announced)
         && last_arrival.elapsed() < MAX_GROUP_WAIT
     {
         match receiver.try_recv() {
             Ok(packet) => {
+                announced += packet.step_size;
                 batch.push(packet);
                 last_arrival = Instant::now();
             }
@@ -1031,11 +1033,11 @@ mod tests {
     }
 
     /// A request and the channel its answer arrives on.
-    fn request(more_coming: bool) -> (Packet, flume::Receiver<ReturnMessage>) {
+    fn request(step_size: usize) -> (Packet, flume::Receiver<ReturnMessage>) {
         let (resender, answer) = flume::bounded(1);
         let job = vec![1.0; INPUT_LEN];
         let id = String::new();
-        (Packet { job, resender, id, more_coming }, answer)
+        (Packet { job, resender, id, step_size }, answer)
     }
 
     #[test]
@@ -1043,7 +1045,7 @@ mod tests {
         let (send, recv) = flume::unbounded();
         let sender = thread::spawn(move || {
             for i in 0..20 {
-                send.send(request(i < 19).0).unwrap();
+                send.send(request(if i == 0 { 20 } else { 0 }).0).unwrap();
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_micros(100) {} // slower than the collector
             }
@@ -1054,10 +1056,28 @@ mod tests {
     }
 
     #[test]
+    fn steps_of_two_games_sent_at_the_same_time_become_one_batch() {
+        let (send, recv) = flume::unbounded();
+        // the first game's step is complete while the second game is still sending
+        for step_size in [5, 4, 0, 0, 0, 0] {
+            send.send(request(step_size).0).unwrap();
+        }
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            for _ in 0..3 {
+                send.send(request(0).0).unwrap();
+            }
+            send
+        });
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 9);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
     fn a_missing_rest_of_a_step_does_not_hold_up_a_batch() {
         // the search was cancelled, or another executor took the rest
         let (send, recv) = flume::unbounded();
-        send.send(request(true).0).unwrap();
+        send.send(request(8).0).unwrap();
         let start = Instant::now();
         assert_eq!(collect_group(&recv, 256).unwrap().len(), 1);
         assert!(start.elapsed() < Duration::from_millis(50), "{:?}", start.elapsed());
@@ -1096,7 +1116,7 @@ mod tests {
         thread::spawn(move || executor_main_prewarmed(net_recv, job_recv, 8, None, ready_send, 0));
         // the width of the policy output tells the two networks apart
         let policy_width = || {
-            let (packet, answer) = request(false);
+            let (packet, answer) = request(1);
             job_send.send(packet).unwrap();
             let ReturnMessage::ReturnMessage(answer) =
                 answer.recv_timeout(Duration::from_secs(60)).expect("no answer");

@@ -172,6 +172,8 @@ impl std::fmt::Display for NetSource {
 pub struct StepStats {
     pub descents: usize,
     pub collisions: usize,
+    /// leaves the network evaluated; the others were terminal, cached or collisions
+    pub evaluated: usize,
 }
 
 #[derive(Debug)]
@@ -320,9 +322,9 @@ impl Tree {
             .iter()
             .map(|(_, input_b)| Self::eval_request(input_b))
             .unzip();
-        let last = packets.len().saturating_sub(1);
+        stats.evaluated = packets.len();
         for (i, mut packet) in packets.into_iter().enumerate() {
-            packet.more_coming = i < last;
+            packet.step_size = if i == 0 { stats.evaluated } else { 0 };
             tensor_exe_send.send_async(packet).await.unwrap();
         }
 
@@ -646,7 +648,7 @@ impl Tree {
             job: board_input(bs),
             resender: resender_send,
             id: generator_thread_name(),
-            more_coming: false,
+            step_size: 0,
         };
 
         (pack, resender_recv)
