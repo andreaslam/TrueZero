@@ -13,7 +13,7 @@ use litchee::{
         challenges::LichessChallengeColor,
         games::LichessGameStatusName,
     },
-    model::LichessColor,
+    model::{LichessColor, LichessTitle},
 };
 use lru::LruCache;
 use tokio::time::{sleep, timeout};
@@ -62,6 +62,7 @@ struct Game<'a> {
     us: Color,
     initial_fen: String,
     opponent: Option<String>,
+    opponent_is_bot: bool,
     rated: Option<bool>,
     /// (initial seconds, increment seconds); `None` for games without a clock
     clock: Option<(u32, u32)>,
@@ -91,6 +92,7 @@ pub async fn run_game(bot: &Bot, id: &str, color: LichessColor) -> Result<(), Bo
         us: to_color(color),
         initial_fen: "startpos".into(),
         opponent: None,
+        opponent_is_bot: false,
         rated: None,
         clock: None,
         positions: Vec::new(),
@@ -141,6 +143,8 @@ impl Game<'_> {
             Color::White => full.black.as_ref(),
             Color::Black => full.white.as_ref(),
         };
+        self.opponent_is_bot =
+            opponent.is_some_and(|player| player.title == Some(LichessTitle::Bot));
         // the built-in Lichess AI and anonymous players have no account to challenge (or to
         // count games against)
         self.opponent = opponent
@@ -380,6 +384,19 @@ impl Game<'_> {
             return;
         };
         self.bot.record_game(opponent);
+        if self.opponent_is_bot {
+            let Some(change) = self.bot.rating_change(&self.id).await else {
+                println!("[Lichess] Not offering {opponent} a rematch: no rating change reported.");
+                return;
+            };
+            if !self.bot.rating_to_gain(opponent) {
+                println!(
+                    "[Lichess] Not offering {opponent} a rematch: no rating to gain ({change:+} \
+                     in this game)."
+                );
+                return;
+            }
+        }
         if self.bot.opponent_limit_reached(opponent) {
             println!("[Lichess] Not offering {opponent} a rematch: played them enough for now.");
             return;
