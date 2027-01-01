@@ -10,7 +10,7 @@ use flume::Sender;
 use futures_util::StreamExt;
 use litchee::{
     api::gameplay::{
-        board::LichessIncomingEvent,
+        board::{LichessGameEventInfo, LichessIncomingEvent},
         challenges::{
             LichessChallenge, LichessChallengeColor, LichessChallengeStatus, LichessTimeControl,
         },
@@ -81,6 +81,14 @@ struct ChallengePause {
 impl Bot {
     pub fn active_games(&self) -> usize {
         self.games.lock().unwrap().len()
+    }
+
+    /// stub
+    pub fn note_rating_change(&self, _game: &LichessGameEventInfo) {}
+
+    /// stub
+    pub fn rating_to_gain(&self, _opponent: &str) -> bool {
+        true
     }
 
     /// Records a finished game against `opponent`.
@@ -440,6 +448,45 @@ mod tests {
         bot.record_game("somebot");
         assert!(bot.opponent_limit_reached("SOMEBOT"));
         assert!(!bot.opponent_limit_reached("OtherBot"));
+    }
+
+    /// Whether we play on against a bot after games in which Lichess changed our rating like this
+    /// (`None`: a casual game).
+    fn plays_on(changes: &[Option<i32>]) -> bool {
+        let bot = test_bot();
+        for (game, change) in changes.iter().enumerate() {
+            let mut json = serde_json::json!({
+                "gameId": format!("game{game}"),
+                "color": "white",
+                "opponent": {"id": "rival", "username": "Rival", "rating": 1900}
+            });
+            if let Some(change) = change {
+                json["ratingDiff"] = (*change).into();
+            }
+            bot.note_rating_change(&serde_json::from_value(json).unwrap());
+        }
+        bot.rating_to_gain("Rival")
+    }
+
+    #[test]
+    fn plays_a_bot_again_only_while_our_rating_rises() {
+        assert!(plays_on(&[]), "not played yet");
+        assert!(plays_on(&[Some(12)]), "won");
+        assert!(plays_on(&[Some(4)]), "drew with a stronger bot");
+        assert!(plays_on(&[Some(11), Some(-3)]), "still ahead over both games");
+        assert!(!plays_on(&[Some(-1)]), "lost to a much stronger bot");
+        assert!(!plays_on(&[Some(5), Some(-6)]), "behind over both games");
+        assert!(!plays_on(&[Some(0)]), "beat a bot too weak to gain from");
+        assert!(!plays_on(&[None]), "casual: no rating to gain");
+    }
+
+    #[test]
+    fn rating_changes_are_per_opponent() {
+        let bot = test_bot();
+        let game = r#"{"gameId":"g","ratingDiff":-6,"opponent":{"id":"rival","username":"Rival"}}"#;
+        bot.note_rating_change(&serde_json::from_str(game).unwrap());
+        assert!(!bot.rating_to_gain("RIVAL"));
+        assert!(bot.rating_to_gain("stranger"));
     }
 
     fn challenge_with_time_control(time_control: &str) -> LichessChallenge {
