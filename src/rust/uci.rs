@@ -115,7 +115,7 @@ pub fn time_to_nodes(
 /// Invariant: an explicit `go nodes N` is honoured. When a clock or
 /// `movetime` is also given, the stricter of the two limits applies; with no
 /// limit at all the default from `time_to_nodes` (1600) is used.
-pub fn go_visit_limit(
+pub fn old_go_visit_limit(
     explicit_nodes: Option<u128>,
     side_to_move: Color,
     times: [Option<u64>; 2],
@@ -130,6 +130,16 @@ pub fn go_visit_limit(
         Some(n) => n.max(1),
         None => timed_nodes,
     }
+}
+
+/// stub
+pub fn go_visit_limit(explicit_nodes: Option<u128>, _timed: bool) -> u128 {
+    explicit_nodes.unwrap_or(1600)
+}
+
+/// stub
+pub fn time_budget(clock: u64, _increment: u64, _moves_to_go: u64, _overhead: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(clock + 5)
 }
 
 pub fn run_uci(net_source: NetSource) {
@@ -508,7 +518,7 @@ fn handle_go(
     }
     debug_print!("mode: {}", mode);
 
-    let nodes = go_visit_limit(
+    let nodes = old_go_visit_limit(
         explicit_nodes,
         bs.board().side_to_move(),
         times,

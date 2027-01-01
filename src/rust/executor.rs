@@ -26,6 +26,8 @@ pub struct Packet {
     pub job: Vec<f32>,
     pub resender: Sender<ReturnMessage>,
     pub id: String,
+    /// Whether more requests of the same search step follow at once.
+    pub more_coming: bool,
 }
 
 pub struct ExecutorPacket {
@@ -535,6 +537,30 @@ pub fn executor_main(
     .unwrap();
 }
 
+/// stub
+pub fn executor_main_prewarmed(
+    _net_receiver: Receiver<NetSource>,
+    _tensor_receiver: Receiver<Packet>,
+    _max_batch_size: usize,
+    _evals_per_sec_sender: Option<Sender<CollectorMessage>>,
+    executor_ready_sender: Sender<bool>,
+    _executor_id: usize,
+) {
+    executor_ready_sender.send(false).unwrap();
+}
+
+/// stub
+fn collect_group(receiver: &Receiver<Packet>, max_batch_size: usize) -> Option<Vec<Packet>> {
+    collect_batch(receiver, max_batch_size)
+}
+
+/// stub
+fn warm_up_until_steady(sizes: &[usize], mut run: impl FnMut(usize) -> Duration) {
+    for &size in sizes {
+        run(size);
+    }
+}
+
 pub fn executor_static(
     net_path: impl Into<NetSource>,
     tensor_receiver: Receiver<Packet>, // receive tensors from mcts
@@ -622,10 +648,10 @@ pub fn executor_static(
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_batch, collect_rest, evaluate, half_precision_is_safe, output_difference,
-        set_autocast, BatchBuffers, INPUT_LEN,
+        collect_batch, collect_group, collect_rest, evaluate, executor_main_prewarmed, half_precision_is_safe, output_difference,
+        set_autocast, warm_up_until_steady, BatchBuffers, Packet, ReturnMessage, INPUT_LEN,
     };
-    use crate::mcts_trainer::Net;
+    use crate::mcts_trainer::{Net, NetSource};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -807,5 +833,100 @@ mod tests {
         assert_eq!(output_difference((&value, &policy), (&value, &overflowed), 1), None);
         let nan = [f32::NAN, 1.0, 2.0, 3.0, 40.0];
         assert_eq!(output_difference((&value, &policy), (&nan, &policy), 1), None);
+    }
+
+    /// A request and the channel its answer arrives on.
+    fn request(more_coming: bool) -> (Packet, flume::Receiver<ReturnMessage>) {
+        let (resender, answer) = flume::bounded(1);
+        let job = vec![1.0; INPUT_LEN];
+        let id = String::new();
+        (Packet { job, resender, id, more_coming }, answer)
+    }
+
+    #[test]
+    fn a_step_sent_one_request_at_a_time_becomes_one_batch() {
+        let (send, recv) = flume::unbounded();
+        let sender = thread::spawn(move || {
+            for i in 0..20 {
+                send.send(request(i < 19).0).unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_micros(100) {} // slower than the collector
+            }
+            send
+        });
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 20);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn a_missing_rest_of_a_step_does_not_hold_up_a_batch() {
+        // the search was cancelled, or another executor took the rest
+        let (send, recv) = flume::unbounded();
+        send.send(request(true).0).unwrap();
+        let start = Instant::now();
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(50), "{:?}", start.elapsed());
+        drop(send);
+    }
+
+    #[test]
+    fn warming_up_repeats_until_no_batch_size_is_slow() {
+        // the first two runs of each size are slow, as when libtorch still compiles the network
+        let mut runs = std::collections::HashMap::new();
+        warm_up_until_steady(&[1, 8, 64], |size| {
+            let run = runs.entry(size).or_insert(0);
+            *run += 1;
+            Duration::from_millis(if *run <= 2 { 3000 } else { 5 })
+        });
+        assert!(runs.len() == 3 && runs.values().all(|&n| n >= 4), "{runs:?}");
+
+        // a network that never settles must not keep the bot waiting for ever
+        let mut count = 0;
+        warm_up_until_steady(&[1], |_| {
+            count += 1;
+            Duration::from_millis(if count % 2 == 0 { 1 } else { 1000 })
+        });
+        assert!(count < 50);
+    }
+
+    #[test]
+    fn a_new_net_is_swapped_in_without_stopping_the_old_one() {
+        let path = |name: &str| {
+            let root = env!("CARGO_MANIFEST_DIR");
+            NetSource::Path(format!("{root}/../../tests/fixtures/{name}"))
+        };
+        let (net_send, net_recv) = flume::unbounded();
+        let (job_send, job_recv) = flume::unbounded();
+        let (ready_send, ready_recv) = flume::unbounded();
+        thread::spawn(move || executor_main_prewarmed(net_recv, job_recv, 8, None, ready_send, 0));
+        // the width of the policy output tells the two networks apart
+        let policy_width = || {
+            let (packet, answer) = request(false);
+            job_send.send(packet).unwrap();
+            let ReturnMessage::ReturnMessage(answer) =
+                answer.recv_timeout(Duration::from_secs(60)).expect("no answer");
+            answer.unwrap().packet.1.len()
+        };
+        let wait = Duration::from_secs(60);
+
+        net_send.send(path("echo_net.ts")).unwrap();
+        assert!(ready_recv.recv_timeout(wait).unwrap());
+        let first = policy_width();
+        assert_ne!(first, 10);
+
+        // a net that cannot be loaded leaves the old one playing
+        net_send.send(path("missing.ts")).unwrap();
+        assert!(!ready_recv.recv_timeout(wait).unwrap());
+        assert_eq!(policy_width(), first);
+
+        net_send.send(path("half_net.ts")).unwrap();
+        while ready_recv.is_empty() {
+            policy_width(); // answered all the time
+        }
+        assert!(ready_recv.recv().unwrap());
+        assert_eq!(policy_width(), 10);
+
+        // the executor exits the process once its channels close, so keep them open
+        std::mem::forget((net_send, job_send));
     }
 }

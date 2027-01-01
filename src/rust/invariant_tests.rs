@@ -686,21 +686,16 @@ fn m2_engine_is_chosen_by_side_to_move() {
 
 // ---- U: UCI --------------------------------------------------------------------------------
 
-/// U1. `go nodes N` is honoured; with a clock as well the stricter limit applies; with no
-/// limit the default of 1600 visits is used.
+/// U1. `go nodes N` is honoured; on a clock or with `movetime` only time limits the search, and
+/// with no limit the default of 1600 visits is used.
 #[test]
 fn u1_go_nodes_sets_the_visit_limit() {
     use crate::uci::go_visit_limit;
-    let none = [None, None];
-    assert_eq!(go_visit_limit(Some(800), Color::White, none, none, 30, None), 800);
-    assert_eq!(go_visit_limit(None, Color::White, none, none, 30, None), 1600);
-    // 30 s on White's clock, 30 moves to go: 1000 ms -> 100 visits
-    let clock = [Some(30_000), Some(1)];
-    assert_eq!(go_visit_limit(None, Color::White, clock, none, 30, None), 100);
-    assert_eq!(go_visit_limit(Some(50), Color::White, clock, none, 30, None), 50);
-    assert_eq!(go_visit_limit(Some(5000), Color::White, clock, none, 30, None), 100);
-    // movetime 2000 ms -> 200 visits
-    assert_eq!(go_visit_limit(Some(5000), Color::Black, none, none, 30, Some(2000)), 200);
+    assert_eq!(go_visit_limit(Some(800), false), 800);
+    assert_eq!(go_visit_limit(None, false), 1600);
+    assert_eq!(go_visit_limit(Some(50), true), 50);
+    // 30 s on the clock used to mean 100 visits, however fast the network was
+    assert!(go_visit_limit(None, true) >= 100_000);
 }
 
 // ---- V: virtual-loss leaf batching ---------------------------------------------------------
@@ -1109,6 +1104,7 @@ fn x1_executor_returns_each_request_its_own_outputs() {
                 job: board_input(p),
                 resender: tx,
                 id: format!("request-{i}"),
+                more_coming: false,
             };
             job_send.send(packet).unwrap();
             rx
@@ -1356,4 +1352,120 @@ fn u4_resumed_games_survive_another_stop() {
     let (games, _) = UnfinishedGames::open(&path, 2);
     assert_eq!(games.save().unwrap(), 1);
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+// ---- T: playing on a clock (UCI and Lichess) -------------------------------------------------
+
+/// A network that takes `latency` for every batch, whatever its size, like a GPU does for small
+/// batches. Each batch is everything that is queued when it starts.
+fn spawn_slow_stub(latency: std::time::Duration, policy: StubPolicy) -> flume::Sender<Packet> {
+    let (send, recv) = flume::unbounded::<Packet>();
+    std::thread::spawn(move || {
+        while let Ok(first) = recv.recv() {
+            let batch: Vec<Packet> = std::iter::once(first).chain(recv.try_iter()).collect();
+            std::thread::sleep(latency);
+            for packet in batch {
+                let (head, logits) = stub_outputs(&packet.job, StubValue::Material, policy);
+                let _ = packet
+                    .resender
+                    .send(ReturnMessage::ReturnMessage(Ok(ReturnPacket {
+                        packet: (head.to_vec(), logits),
+                        id: packet.id,
+                    })));
+            }
+        }
+    });
+    send
+}
+
+/// Searches `fen` for `budget_ms` with up to `leaves` leaves at once; returns the visits and the
+/// time taken.
+fn timed_search(fen: &str, budget_ms: u64, leaves: usize, stop_early: bool) -> (u32, std::time::Duration) {
+    use crate::mcts::{get_move_timed, TimeLimit};
+    use std::time::{Duration, Instant};
+    let mut settings = settings(TypeRequest::NonTrainerSearch, 1_000_000);
+    settings.batch_size = leaves;
+    let start = Instant::now();
+    let limit = TimeLimit {
+        start,
+        budget: Duration::from_millis(budget_ms),
+        stop_early,
+    };
+    let (_, _, _, _, visits) = futures::executor::block_on(get_move_timed(
+        BoardStack::new(Board::from_fen(fen, false).unwrap()),
+        spawn_slow_stub(Duration::from_millis(10), StubPolicy::Uniform),
+        settings,
+        Some(limit),
+        None,
+        &mut new_cache(),
+    ));
+    (visits, start.elapsed())
+}
+
+const QUIET_FEN: &str = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3";
+
+/// T1. The time budget alone ends a search on a clock: it is used, and not overrun.
+#[test]
+fn t1_a_timed_search_uses_its_time_and_stops_in_time() {
+    let (visits, time) = timed_search(QUIET_FEN, 400, 1, false);
+    assert!(time.as_millis() >= 300, "stopped after {time:?} of 400 ms");
+    assert!(time.as_millis() <= 450, "took {time:?} of 400 ms");
+    // the old rule, 100 visits per second of budget, would have stopped at 40 or earlier
+    assert!(visits > 10, "{visits} visits");
+}
+
+/// T2. With many leaves at once, a search makes many more visits in the same time.
+#[test]
+fn t2_parallel_leaves_multiply_the_visits_in_the_same_time() {
+    let (one, _) = timed_search(QUIET_FEN, 400, 1, false);
+    let (many, _) = timed_search(QUIET_FEN, 400, 512, false);
+    assert!(many > 10 * one, "{many} visits with 512 leaves, {one} with 1");
+}
+
+/// T3. The leaves in flight grow with the tree: a large share of a small tree would be guesses.
+#[test]
+fn t3_leaves_in_flight_grow_with_the_tree() {
+    use crate::mcts::leaves_in_flight;
+    assert_eq!(leaves_in_flight(5_000, 1), 1, "1 leaf is sequential search at any size");
+    assert!(leaves_in_flight(1, 2048) <= 8);
+    assert!(leaves_in_flight(400, 2048) <= 200);
+    assert_eq!(leaves_in_flight(1_000_000, 2048), 2048);
+    let mut last = 0;
+    for visits in 0..20_000 {
+        let leaves = leaves_in_flight(visits, 2048);
+        assert!((1..=2048).contains(&leaves) && leaves >= last);
+        last = leaves;
+    }
+}
+
+/// T4. A forced move is played at once, and a search ends when no other move can catch up.
+#[test]
+fn t4_a_settled_search_stops_early() {
+    // the king in the corner has one legal move
+    let (_, time) = timed_search("7k/8/8/8/8/8/5q2/7K b - - 0 1", 300, 1, true);
+    assert!(time.as_millis() >= 200, "Black has many moves, stopped after {time:?}");
+    let (_, time) = timed_search("k7/8/8/8/8/8/r7/7K w - - 0 1", 2_000, 1, true);
+    assert!(time.as_millis() < 500, "one legal move took {time:?}");
+}
+
+/// T5. The time for one move: a share of the clock plus most of the increment, and never so much
+/// that the clock could run out, also when the increment is larger than the clock.
+#[test]
+fn t5_time_budget_is_a_safe_share_of_the_clock() {
+    use crate::uci::time_budget;
+    // 1+0 and 3+2, 30 moves to go, 50 ms lost per move
+    assert_eq!(time_budget(60_000, 0, 30, 50).as_millis(), 2_000);
+    assert_eq!(time_budget(180_000, 2_000, 30, 50).as_millis(), 7_500);
+    for clock in [0, 1, 20, 60, 100, 500, 1_000, 10_000, 600_000] {
+        for increment in [0, 1_000, 30_000] {
+            for moves_to_go in [0, 1, 2, 30] {
+                let budget = time_budget(clock, increment, moves_to_go, 50).as_millis() as u64;
+                let left = clock.saturating_sub(50);
+                assert!(
+                    budget <= left.max(1),
+                    "{budget} ms of {clock}+{increment}, {moves_to_go} moves to go"
+                );
+            }
+        }
+    }
 }

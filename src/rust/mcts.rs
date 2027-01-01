@@ -186,3 +186,34 @@ pub async fn get_move(
         tree.nodes[0].visits,
     )
 }
+
+/// stub
+pub struct TimeLimit {
+    pub start: Instant,
+    pub budget: std::time::Duration,
+    pub stop_early: bool,
+}
+
+/// stub
+pub fn leaves_in_flight(_visits: u32, max: usize) -> usize {
+    max
+}
+
+/// stub
+pub async fn get_move_timed(
+    bs: BoardStack,
+    tensor_exe_send: Sender<Packet>,
+    mut settings: SearchSettings,
+    _limit: Option<TimeLimit>,
+    stop_signal: Option<Receiver<UCIMsg>>,
+    cache: &mut LruCache<CacheEntryKey, ZeroEvaluationAbs>,
+) -> (
+    Move,
+    ZeroEvaluationAbs,
+    Option<Vec<usize>>,
+    ZeroEvaluationAbs,
+    u32,
+) {
+    settings.max_nodes = Some(1);
+    get_move(bs, tensor_exe_send, settings, stop_signal, cache).await
+}

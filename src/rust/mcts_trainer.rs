@@ -669,6 +669,7 @@ impl Tree {
             job: board_input(bs),
             resender: resender_send,
             id: generator_thread_name(),
+            more_coming: false,
         };
 
         (pack, resender_recv)
