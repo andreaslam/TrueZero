@@ -16,7 +16,6 @@ use flume::{Receiver, Sender, TryRecvError};
 use lru::LruCache;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::{
-    cmp::{max, min},
     fmt,
     ops::Range,
     time::Instant,
@@ -182,6 +181,8 @@ pub struct Tree {
     pub settings: SearchSettings,
     pub pv: String,
     pub root_net_policy: Option<Vec<f32>>,
+    /// depth of the deepest descent so far (UCI `seldepth`)
+    pub max_depth: usize,
     /// leaves gathered per `step` (virtual-loss leaf batching); 1 is plain sequential MCTS.
     /// Set from `SearchSettings::batch_size` by `Tree::new`.
     pub virtual_leaves: usize,
@@ -213,6 +214,7 @@ impl Tree {
             settings,
             pv,
             root_net_policy: None,
+            max_depth: 0,
             virtual_leaves: settings.batch_size.max(1),
         }
     }
@@ -273,11 +275,7 @@ impl Tree {
             }
 
             // check whether board position is in cache
-            let cache_key = CacheEntryKey {
-                hash: input_b.board().hash(),
-                halfmove_clock: input_b.board().halfmove_clock(),
-                repetitions: input_b.get_reps() as u8,
-            };
+            let cache_key = CacheEntryKey::new(&input_b);
 
             if let Some(packet) = cache.get(&cache_key) {
                 // retrieve non-policy data
@@ -322,7 +320,9 @@ impl Tree {
             .iter()
             .map(|(_, input_b)| Self::eval_request(input_b))
             .unzip();
-        for packet in packets {
+        let last = packets.len().saturating_sub(1);
+        for (i, mut packet) in packets.into_iter().enumerate() {
+            packet.more_coming = i < last;
             tensor_exe_send.send_async(packet).await.unwrap();
         }
 
@@ -384,7 +384,7 @@ impl Tree {
                     min_depth,
                     max_depth,
                     eval_string,
-                    self.nodes.len(),
+                    self.nodes[0].visits,
                     nps as usize,
                     ((cache.len() as f32 / cache.cap().get() as f32) * 1000.0) as usize,
                     elapsed_ms as usize,
@@ -543,28 +543,6 @@ impl Tree {
         }
     }
 
-    pub fn depth_range(&self, node: usize) -> (usize, usize) {
-        if let TypeRequest::UCISearch = self.settings.search_type {
-            match self.nodes[node].children.len() {
-                0 => (0, 0),
-                _ => {
-                    let mut total_min = usize::MAX;
-                    let mut total_max = usize::MIN;
-
-                    for child in self.nodes[node].children.clone() {
-                        let (c_min, c_max) = self.depth_range(child);
-                        total_min = min(total_min, c_min);
-                        total_max = max(total_max, c_max);
-                    }
-
-                    (total_min + 1, total_max + 1)
-                }
-            }
-        } else {
-            (0, 0)
-        }
-    }
-
     /// selects the node to expand based on the PUCT formula/policy score if the visit count is 0
     pub fn select(&mut self) -> (usize, BoardStack, (usize, usize)) {
         let mut curr: usize = 0;
@@ -573,7 +551,6 @@ impl Tree {
         let mut input_b: BoardStack = self.board.clone();
         debug_print!("{}", &format!("        board FEN: {}", &input_b.board()));
         let mut depth = 1;
-        let mut max_depth: usize = 1;
 
         loop {
             let curr_node = &self.nodes[curr];
@@ -588,7 +565,6 @@ impl Tree {
             for child in children.clone() {
                 total_visits += self.nodes[child].visits;
             }
-            (_, max_depth) = self.depth_range(curr);
             // pending visits of this round count towards N, so U and Q see the leaves already
             // chosen. A node with children has as many virtual visits as its children together.
             let parent_visits = curr_node.visits + curr_node.virtual_visits;
@@ -656,7 +632,8 @@ impl Tree {
             );
         }
 
-        (curr, input_b, (depth, max_depth))
+        self.max_depth = self.max_depth.max(depth);
+        (curr, input_b, (depth, self.max_depth))
     }
 
     /// builds the evaluation request of `bs` for `executor.rs` and the channel its result comes

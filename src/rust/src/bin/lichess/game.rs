@@ -1,6 +1,9 @@
 //! Playing one Lichess game.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
 
 use cozy_chess::{Board, Color, Move, Piece, Square};
 use futures_util::StreamExt;
@@ -18,30 +21,29 @@ use tzrust::{
     boardmanager::BoardStack,
     cache::CacheEntryKey,
     dataformat::{Outcome, Position, Simulation, ZeroEvaluationAbs, ZeroEvaluationPov},
-    mcts::get_move,
+    mcts::{get_move_timed, TimeLimit},
     mcts_trainer::{EvalMode, TypeRequest},
     selfplay::CollectorMessage,
     settings::{CPUCTSettings, FPUSettings, FpuMode, MovesLeftSettings, PSTSettings, SearchSettings},
-    uci::{check_castling_move_on_output, time_to_nodes, UCIMsg},
+    uci::{check_castling_move_on_output, time_budget, MAX_TIMED_VISITS, MOVES_TO_GO},
 };
 
 use super::{runtime::Bot, BoxError};
 
 const CACHE_SIZE: usize = 100_000;
 
-/// Leaves each search gathers per step with virtual loss (`SearchSettings::batch_size`), so a
-/// game keeps several evaluations in flight. 1 would be plain sequential MCTS.
-const LICHESS_VIRTUAL_LEAVES: usize = 4;
+/// Leaves that all games together keep in flight, at most. They are evaluated in batches of up to
+/// this size. Each search gets an equal share, gathered with virtual loss
+/// (`SearchSettings::batch_size`), and uses less of it while its tree is small.
+pub const LEAVES_IN_FLIGHT: usize = 2048;
 
-const MOVES_TO_GO: u64 = 30;
-const MAX_SEARCH_TIME_MS: u128 = 10_000;
-const MIN_SEARCH_TIME_MS: u64 = 25;
-const SHORT_TIME_RESERVE_MS: u64 = 35;
-const LONG_TIME_RESERVE_FRACTION: f64 = 0.15;
-const NO_TIME_LIMIT_NODES: u128 = 2_000;
-const NO_TIME_LIMIT_SEARCH_TIME: Duration = Duration::from_secs(60);
-/// Inference can be delayed while batches are flushed; give a search this much time on top of
-/// its budget before falling back to a legal move.
+/// Longest search for one move, and the time for one move in a game without a clock.
+const MAX_SEARCH_TIME: Duration = Duration::from_secs(30);
+const NO_CLOCK_SEARCH_TIME: Duration = Duration::from_secs(10);
+/// Time on our clock per move that is not search: the way to Lichess and back.
+const MOVE_OVERHEAD_MS: u64 = 150;
+/// A search that is still waiting for the network this long after its time gives up, so that a
+/// stuck GPU does not lose the game on time.
 const SEARCH_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Accept a draw offer, or offer a draw, when our clock is this low.
@@ -76,6 +78,7 @@ enum Search {
         /// Root value from our point of view.
         value: f32,
         position: Position,
+        time: Duration,
     },
     /// No search was possible or it timed out.
     Fallback(Move),
@@ -161,6 +164,7 @@ impl Game<'_> {
             return Ok(true);
         }
 
+        let start = Instant::now();
         let bs = replay(&self.initial_fen, &state.moves)?;
         let ply = state.moves.split_whitespace().count();
         if bs.board().side_to_move() != self.us || self.moved_at_ply == Some(ply) {
@@ -196,24 +200,27 @@ impl Game<'_> {
                     None => return Ok(false),
                 }
             } else {
-                self.search(&bs, state).await
+                self.search(&bs, state, start).await
             }
         } else {
-            self.search(&bs, state).await
+            self.search(&bs, state, start).await
         };
 
-        let (mv, value, mut position) = match search {
+        let (mv, value, mut position, effort) = match search {
             Search::Searched {
                 mv,
                 value,
                 position,
+                time,
             } => {
                 if draw_offered && value <= DRAW_MAX_VALUE && self.accept_draw().await {
                     return Ok(false);
                 }
-                (mv, value, Some(position))
+                let visits = position.zero_visits;
+                let effort = format!(", {visits} visits in {:.2} s", time.as_secs_f64());
+                (mv, value, Some(position), effort)
             }
-            Search::Fallback(mv) => (mv, f32::NAN, None),
+            Search::Fallback(mv) => (mv, f32::NAN, None, String::new()),
         };
 
         let uci = check_castling_move_on_output(&bs, mv).to_string();
@@ -228,7 +235,7 @@ impl Game<'_> {
             {
                 Ok(()) => {
                     println!(
-                        "[Lichess] Game {}: played {uci} (value {value:.3}{}).",
+                        "[Lichess] Game {}: played {uci} (value {value:.3}{effort}{}).",
                         self.id,
                         if offer_draw { ", offering a draw" } else { "" }
                     );
@@ -263,41 +270,45 @@ impl Game<'_> {
         }
     }
 
-    async fn search(&mut self, bs: &BoardStack, state: &LichessGameState) -> Search {
-        let (nodes, time) = search_budget(state, self.us, self.bot.active_games());
-        let settings = search_settings(nodes, self.bot.collector.is_some());
-
-        let (stop_send, stop_recv) = flume::bounded(1);
-        let stopper = tokio::spawn(async move {
-            sleep(time).await;
-            let _ = stop_send.send(UCIMsg::UCIStopMessage);
-        });
+    /// Searches `bs`; our clock has been running since `start`.
+    async fn search(&mut self, bs: &BoardStack, state: &LichessGameState, start: Instant) -> Search {
+        let active_games = self.bot.active_games().max(1);
+        let settings = search_settings(active_games, self.bot.collector.is_some());
+        let (budget, grace) = search_time(state, self.us);
+        let limit = TimeLimit {
+            start,
+            budget,
+            stop_early: true,
+        };
         let result = timeout(
-            time + SEARCH_TIMEOUT_GRACE,
-            get_move(
+            budget + grace,
+            get_move_timed(
                 bs.clone(),
                 self.bot.tensor_send.clone(),
                 settings,
-                Some(stop_recv),
+                Some(limit),
+                None,
                 &mut self.cache,
             ),
         )
         .await;
-        stopper.abort();
 
         let Ok((mv, net_evaluation, _, search_evaluation, visits)) = result else {
             eprintln!(
-                "[Lichess] Game {}: search did not finish in {time:?} (+{SEARCH_TIMEOUT_GRACE:?}); \
-                 playing a legal move instead.",
+                "[Lichess] Game {}: the network did not answer in {budget:?} (+{grace:?}); \
+                 playing without a finished search.",
                 self.id
             );
-            return Search::Fallback(first_legal_move(bs.board()).expect("our turn, not terminal"));
+            return Search::Fallback(
+                move_without_search(bs, &mut self.cache).expect("our turn, not terminal"),
+            );
         };
 
         let side = bs.board().side_to_move();
         let values = search_evaluation.values.to_relative(side);
         Search::Searched {
             mv,
+            time: start.elapsed(),
             value: values.value,
             position: Position {
                 board: bs.clone(),
@@ -405,9 +416,9 @@ fn to_color(color: LichessColor) -> Color {
     }
 }
 
-/// Search settings for one move. `collect_data`: the game is recorded as training data, so the
+/// Search settings for one move while `active_games` are played. `collect_data`: the game is recorded as training data, so the
 /// root gets Dirichlet noise and policy temperature.
-fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
+fn search_settings(active_games: usize, collect_data: bool) -> SearchSettings {
     SearchSettings {
         fpu: FPUSettings {
             root_fpu: FpuMode::Fixed(0.5),
@@ -423,7 +434,7 @@ fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
             root_c_puct: 3.0,
             children_c_puct: 2.0,
         },
-        max_nodes: Some(nodes),
+        max_nodes: Some(MAX_TIMED_VISITS / active_games as u128),
         alpha: 0.3,
         eps: 0.25,
         // root noise and policy temperature only when the game is training data
@@ -436,7 +447,7 @@ fn search_settings(nodes: u128, collect_data: bool) -> SearchSettings {
             root_pst: 1.75,
             children_pst: 1.5,
         },
-        batch_size: LICHESS_VIRTUAL_LEAVES,
+        batch_size: (LEAVES_IN_FLIGHT / active_games).max(1),
     }
 }
 
@@ -446,31 +457,40 @@ fn is_unlimited(state: &LichessGameState) -> bool {
     no_clock || state.wtime >= 86_400_000 || state.btime >= 86_400_000
 }
 
-/// Node and time budget for one move.
+/// Time to search one move, and how much longer to wait for a network that does not answer.
 ///
-/// The clock is per game, so the time is not shared between games, but the executors are, so
-/// the node budget is.
-fn search_budget(state: &LichessGameState, us: Color, active_games: usize) -> (u128, Duration) {
+/// Every game has its own clock, so the time is not shared between games.
+fn search_time(state: &LichessGameState, us: Color) -> (Duration, Duration) {
     if is_unlimited(state) {
-        return (NO_TIME_LIMIT_NODES, NO_TIME_LIMIT_SEARCH_TIME);
+        return (NO_CLOCK_SEARCH_TIME, SEARCH_TIMEOUT_GRACE);
     }
-    let ms = |value: i64| Some(value.max(0) as u64);
-    let (time, nodes) = time_to_nodes(
-        us,
-        [ms(state.wtime), ms(state.btime)],
-        [ms(state.winc), ms(state.binc)],
-        MOVES_TO_GO,
-        Some(MAX_SEARCH_TIME_MS),
-    );
-    let time = time.unwrap_or(0) as u64;
-    let reserve = if time < 1_000 {
-        SHORT_TIME_RESERVE_MS.min(time / 3)
-    } else {
-        (time as f64 * LONG_TIME_RESERVE_FRACTION) as u64
+    let (clock, increment) = match us {
+        Color::White => (state.wtime, state.winc),
+        Color::Black => (state.btime, state.binc),
     };
-    let time = time.saturating_sub(reserve).max(MIN_SEARCH_TIME_MS);
-    let nodes = (nodes / active_games.max(1) as u128).max(1);
-    (nodes, Duration::from_millis(time))
+    let (clock, increment) = (clock.max(0) as u64, increment.max(0) as u64);
+    let budget = time_budget(clock, increment, MOVES_TO_GO, MOVE_OVERHEAD_MS).min(MAX_SEARCH_TIME);
+    (budget, SEARCH_TIMEOUT_GRACE.min(Duration::from_millis(clock / 4)))
+}
+
+/// The network's favourite move if it has evaluated `bs`, otherwise any legal move.
+fn move_without_search(
+    bs: &BoardStack,
+    cache: &mut LruCache<CacheEntryKey, ZeroEvaluationAbs>,
+) -> Option<Move> {
+    let Some(evaluation) = cache.get(&CacheEntryKey::new(bs)) else {
+        return first_legal_move(bs.board());
+    };
+    let mut moves = Vec::new();
+    bs.board().generate_moves(|m| {
+        moves.extend(m);
+        false
+    });
+    moves
+        .into_iter()
+        .zip(&evaluation.policy)
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(mv, _)| mv)
 }
 
 /// Replays a Lichess game into a `BoardStack`, keeping the history needed to detect repetitions.
@@ -531,6 +551,7 @@ fn first_legal_move(board: &Board) -> Option<Move> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tzrust::dataformat::ZeroValuesAbs;
 
     #[test]
     fn replay_tracks_side_to_move_and_castling() {
@@ -557,13 +578,53 @@ mod tests {
     }
 
     #[test]
-    fn bot_search_uses_virtual_loss() {
-        assert!(LICHESS_VIRTUAL_LEAVES > 1, "virtual loss must be on for the bot");
+    fn games_share_the_leaves_in_flight() {
         for collect_data in [false, true] {
-            let settings = search_settings(600, collect_data);
-            assert_eq!(settings.batch_size, LICHESS_VIRTUAL_LEAVES);
-            assert_eq!(settings.max_nodes, Some(600));
+            let leaves = |games| search_settings(games, collect_data).batch_size;
+            assert_eq!(leaves(1), LEAVES_IN_FLIGHT);
+            assert_eq!(leaves(4), LEAVES_IN_FLIGHT / 4);
+            assert!(leaves(LEAVES_IN_FLIGHT * 2) >= 1);
         }
+    }
+
+    fn state(wtime: i64, winc: i64) -> LichessGameState {
+        serde_json::from_str(&format!(
+            r#"{{"type":"gameState","moves":"","wtime":{wtime},"btime":30000,"winc":{winc},"binc":0,"status":"started"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_time_never_exceeds_the_clock() {
+        for clock in [1, 100, 500, 2_000, 60_000, 1_800_000] {
+            for increment in [0, 2_000, 60_000] {
+                let (budget, grace) = search_time(&state(clock, increment), Color::White);
+                let total = (budget + grace).as_millis() as i64;
+                assert!(total <= clock, "{total} ms of {clock}+{increment}");
+            }
+        }
+        let (budget, _) = search_time(&state(60_000, 0), Color::White);
+        assert!(budget >= Duration::from_millis(1_500), "1+0: {budget:?}");
+        let (budget, _) = search_time(&state(1_800_000, 0), Color::White);
+        assert_eq!(budget, MAX_SEARCH_TIME);
+    }
+
+    #[test]
+    fn without_a_search_the_move_comes_from_the_policy_if_there_is_one() {
+        let bs = replay("startpos", "").unwrap();
+        let mut cache = LruCache::new(NonZeroUsize::new(4).unwrap());
+        assert!(move_without_search(&bs, &mut cache).is_some());
+
+        let mut moves = Vec::new();
+        bs.board().generate_moves(|m| {
+            moves.extend(m);
+            false
+        });
+        let wanted: Move = "e2e4".parse().unwrap();
+        let policy = moves.iter().map(|&mv| (mv == wanted) as u8 as f32).collect();
+        let values = ZeroValuesAbs::zeros();
+        cache.put(CacheEntryKey::new(&bs), ZeroEvaluationAbs { values, policy });
+        assert_eq!(move_without_search(&bs, &mut cache), Some(wanted));
     }
 
     #[test]

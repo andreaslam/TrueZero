@@ -18,8 +18,9 @@ use std::{
 use flume::{Receiver, Sender};
 use tzrust::{
     data_path, data_path_str,
-    executor::{executor_main, Packet},
+    executor::{executor_main_prewarmed, Packet},
     fileformat::BinaryOutput,
+    mcts_trainer::NetSource,
     message_types::{DataFileType, Entity, MessageServer, MessageType, Statistics},
     selfplay::CollectorMessage,
 };
@@ -67,8 +68,9 @@ impl Config {
 
 const SERVER_HOST: &str = "127.0.0.1";
 const SERVER_PORT: u16 = 38475;
-const NUM_EXECUTORS: usize = 2;
-const BATCH_SIZE: usize = 1024;
+/// One is enough: a game waits for its whole batch, so a second one would only split the batches.
+const NUM_EXECUTORS: usize = 1;
+const BATCH_SIZE: usize = game::LEAVES_IN_FLIGHT;
 /// Games played at once; extra challenges are declined.
 const MAX_CONCURRENT_GAMES: usize = 4;
 /// Record finished games and send them to the server for training.
@@ -93,7 +95,7 @@ fn main() {
     let link: ServerLink = Arc::new(Mutex::new(None));
 
     let (net_senders, net_receivers): (Vec<_>, Vec<_>) = (0..config.num_executors)
-        .map(|_| flume::bounded::<String>(1))
+        .map(|_| flume::bounded::<NetSource>(1))
         .unzip();
     let (executor_ready_send, executor_ready_recv) = flume::unbounded::<bool>();
     let (net_loaded_send, net_loaded_recv) = flume::bounded::<()>(1);
@@ -126,12 +128,12 @@ fn main() {
             std::thread::Builder::new()
                 .name(format!("executor-{executor_id}"))
                 .spawn_scoped(scope, move || {
-                    executor_main(
+                    executor_main_prewarmed(
                         net_receiver,
                         tensor_recv,
                         batch_size,
                         Some(collector_send),
-                        Some(executor_ready_send),
+                        executor_ready_send,
                         executor_id,
                     )
                 })
@@ -177,12 +179,13 @@ fn send_message(stream: &mut impl Write, purpose: MessageType) -> std::io::Resul
 /// are pushed to it live while connected. If the connection drops, it reconnects every
 /// `SERVER_RECONNECT_DELAY`; games keep running on the last loaded net meanwhile.
 ///
-/// Each network is written to a temporary file that is deleted once all executors loaded it.
+/// Each network is written to a temporary file that is deleted once all executors loaded it and
+/// warmed it up. Games keep using the previous network until then.
 /// `net_loaded` fires once, after the first network is loaded.
 fn commander_main(
     server_addr: &str,
     link: ServerLink,
-    net_senders: Vec<Sender<String>>,
+    net_senders: Vec<Sender<NetSource>>,
     executor_ready: Receiver<bool>,
     num_executors: usize,
     net_loaded: Sender<()>,
@@ -231,7 +234,7 @@ fn connect(server_addr: &str) -> Option<TcpStream> {
 /// Handles one server connection until it closes.
 fn serve_connection(
     stream: TcpStream,
-    net_senders: &[Sender<String>],
+    net_senders: &[Sender<NetSource>],
     executor_ready: &Receiver<bool>,
     num_executors: usize,
     net_loaded: &Sender<()>,
@@ -264,15 +267,21 @@ fn serve_connection(
                 }
                 for sender in net_senders {
                     sender
-                        .send(path.clone())
+                        .send(NetSource::Path(path.clone()))
                         .expect("executor network channel disconnected");
                 }
+                // ready means warmed up: the first evaluations of a network are too slow for a game
+                let mut usable = true;
                 for _ in 0..num_executors {
-                    executor_ready
+                    usable &= executor_ready
                         .recv()
                         .expect("executor stopped before loading the network");
                 }
                 let _ = fs::remove_file(&path);
+                if !usable {
+                    eprintln!("[Lichess] Could not use the received network; waiting for the next.");
+                    continue;
+                }
                 println!("[Lichess] Loaded a new network.");
                 let _ = net_loaded.try_send(());
             }
