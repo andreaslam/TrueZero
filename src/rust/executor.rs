@@ -1,19 +1,23 @@
 use crate::{
+    boardmanager::BoardStack,
     debug_print,
-    decoder::{eval_state, eval_state_on_device, softmax, INPUT_LEN},
+    decoder::{board_input, eval_state, eval_state_on_device, softmax, INPUT_LEN},
     mcts_trainer::{Net, NetSource},
     selfplay::CollectorMessage,
     utils::TimeStampDebugger,
 };
 
+use cozy_chess::Board;
 use crossbeam::thread;
 
 use flume::{Receiver, RecvError, Selector, Sender};
+use rand::seq::SliceRandom;
 
 use std::{
     cell::Cell,
     cmp::min,
     collections::VecDeque,
+    panic::{catch_unwind, AssertUnwindSafe},
     process,
     time::{Duration, Instant},
 };
@@ -26,6 +30,8 @@ pub struct Packet {
     pub job: Vec<f32>,
     pub resender: Sender<ReturnMessage>,
     pub id: String,
+    /// On the first request of a search step: how many requests the step sends. 0 on the others.
+    pub step_size: usize,
 }
 
 pub struct ExecutorPacket {
@@ -44,7 +50,9 @@ pub struct ReturnPacket {
 }
 
 pub enum Message {
-    NewNetwork(Result<String, RecvError>),
+    NewNetwork(Result<NetSource, RecvError>),
+    /// A network that was loaded and warmed up on another thread; `None` if that failed.
+    WarmNetwork(Option<Box<WarmNet>>),
     JobTensor(Result<Packet, RecvError>), // (converted) tensor from mcts search that needs NN evaluation
     JobTensorExecutor(Result<ExecutorPacket, RecvError>), // (converted) tensor from mcts search that needs NN evaluation
 
@@ -125,14 +133,43 @@ fn collect_rest<T>(
     batch
 }
 
+/// How long `collect_group` waits for the rest of a search step. The rest is already encoded and on
+/// its way, so this only runs out if the search was cancelled or another executor took the rest.
+const MAX_GROUP_WAIT: Duration = Duration::from_millis(10);
+
+/// [`collect_batch`] that also keeps the requests of one search step together: they are sent one
+/// after the other, so without this the collector wakes on the first ones, and the network runs
+/// once for them and again for the rest. It spins instead of sleeping, as a sleep takes at least
+/// one timer tick on Windows.
+fn collect_group(receiver: &Receiver<Packet>, max_batch_size: usize) -> Option<Vec<Packet>> {
+    let mut batch = collect_batch(receiver, max_batch_size)?;
+    // several games send at the same time, so count what their steps announced
+    let mut announced: usize = batch.iter().map(|packet| packet.step_size).sum();
+    let mut last_arrival = Instant::now();
+    while batch.len() < max_batch_size.min(announced)
+        && last_arrival.elapsed() < MAX_GROUP_WAIT
+    {
+        match receiver.try_recv() {
+            Ok(packet) => {
+                announced += packet.step_size;
+                batch.push(packet);
+                last_arrival = Instant::now();
+            }
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+    Some(batch)
+}
+
 fn handle_requests(
     handler_send: Sender<ExecutorPacket>,
     tensor_receiver: Receiver<Packet>,
     max_batch_size: usize,
+    collect: impl Fn(&Receiver<Packet>, usize) -> Option<(Vec<Packet>, Duration)>,
 ) {
     // `handler_send` holds one batch, so while the network is busy evaluating, new requests
     // queue up in `tensor_receiver` and the next batch takes all of them at once.
-    while let Some((batch, collect_time)) = collect_batch_timed(&tensor_receiver, max_batch_size) {
+    while let Some((batch, collect_time)) = collect(&tensor_receiver, max_batch_size) {
         let mut pack = ExecutorPacket {
             job: VecDeque::with_capacity(batch.len()),
             resenders: VecDeque::with_capacity(batch.len()),
@@ -313,7 +350,8 @@ pub fn half_precision_is_safe(net: &Net, buffers: &mut BatchBuffers, inputs: &[V
         (Err(e), _) => panic!("Evaluation failed: {e}"),
     };
     let safe = difference.is_some_and(|d| d <= HALF_PRECISION_TOLERANCE);
-    println!(
+    // not on stdout, which belongs to the protocol when a UCI engine runs this
+    eprintln!(
         "[Executor] half precision {} (largest output difference {:?} over {n} positions)",
         if safe { "ON" } else { "OFF" },
         difference
@@ -376,6 +414,89 @@ impl ExecutorStats {
     }
 }
 
+/// Batch sizes a new network is warmed up with, next to the largest batch.
+const WARM_UP_SIZES: [usize; 5] = [1, 2, 8, 64, 512];
+/// Runs of each batch size during the warm-up: at least, and at most.
+const WARM_UP_PASSES: (usize, usize) = (4, 12);
+
+/// Calls `run` for every batch size until the last two runs of each took about as long as its
+/// fastest one. The first runs of a network can take seconds (libtorch analyses and compiles it on
+/// its first runs, separately for full and half precision), which loses a fast game.
+fn warm_up_until_steady(sizes: &[usize], mut run: impl FnMut(usize) -> Duration) {
+    let steady = |times: &Vec<Duration>| {
+        let fastest = times.iter().min().copied().unwrap_or_default();
+        // other programs also use the GPU, so small differences say nothing
+        let limit = fastest * 3 + Duration::from_millis(20);
+        times.iter().rev().take(2).all(|&time| time <= limit)
+    };
+    let mut times = vec![Vec::new(); sizes.len()];
+    for pass in 1..=WARM_UP_PASSES.1 {
+        for (&size, times) in sizes.iter().zip(&mut times) {
+            times.push(run(size));
+        }
+        if pass >= WARM_UP_PASSES.0 && times.iter().all(steady) {
+            return;
+        }
+    }
+}
+
+/// A network that already answers as fast as it will, with its buffers and precision.
+pub struct WarmNet {
+    net: Net,
+    buffers: BatchBuffers,
+    half: bool,
+}
+
+impl WarmNet {
+    fn load(source: &NetSource, max_batch_size: usize, executor_id: usize) -> Self {
+        let net = Net::load(source, Some(executor_id));
+        let mut buffers = BatchBuffers::new(max_batch_size, net.device);
+        let positions = warm_up_positions(max_batch_size);
+        let sample = &positions[..positions.len().min(64)];
+        let half = half_precision_is_safe(&net, &mut buffers, sample);
+
+        // a CPU is slow on large batches, and gains nothing from them here
+        let largest = match net.device {
+            Device::Cpu => max_batch_size.min(8),
+            _ => max_batch_size,
+        };
+        let mut sizes: Vec<usize> = WARM_UP_SIZES.into_iter().filter(|&n| n < largest).collect();
+        sizes.push(largest);
+        let mut warm = WarmNet { net, buffers, half };
+        warm_up_until_steady(&sizes, |size| warm.run(&positions[..size]));
+        warm
+    }
+
+    /// Evaluates `inputs`, drops the answers and returns the time it took.
+    fn run(&mut self, inputs: &[Vec<f32>]) -> Duration {
+        let start = Instant::now();
+        let input = self.buffers.fill_input(inputs);
+        let (value, policy) = evaluate(input, &self.net, self.half).expect("Evaluation failed");
+        self.buffers.read_outputs(&value, &policy, inputs.len());
+        start.elapsed()
+    }
+}
+
+/// The inputs of `n` positions from games of random moves.
+fn warm_up_positions(n: usize) -> Vec<Vec<f32>> {
+    let mut rng = rand::thread_rng();
+    let mut bs = BoardStack::new(Board::default());
+    let mut inputs = Vec::with_capacity(n);
+    while inputs.len() < n {
+        if bs.is_terminal() {
+            bs = BoardStack::new(Board::default());
+        }
+        inputs.push(board_input(&bs));
+        let mut moves = Vec::new();
+        bs.board().generate_moves(|m| {
+            moves.extend(m);
+            false
+        });
+        bs.play(*moves.choose(&mut rng).expect("the game is not over"));
+    }
+    inputs
+}
+
 pub fn executor_main(
     net_receiver: Receiver<String>,
     tensor_receiver: Receiver<Packet>,
@@ -383,6 +504,49 @@ pub fn executor_main(
     evals_per_sec_sender: Option<Sender<CollectorMessage>>,
     executor_ready_sender: Option<Sender<bool>>,
     executor_id: usize,
+) {
+    run_executor(
+        net_receiver,
+        tensor_receiver,
+        max_batch_size,
+        evals_per_sec_sender,
+        executor_ready_sender,
+        executor_id,
+        false,
+    )
+}
+
+/// [`executor_main`] for games against a clock. A new network is loaded and warmed up on another
+/// thread while the old one keeps answering, and `executor_ready_sender` gets `true` only once the
+/// new one answers at full speed. It gets `false` if the network could not be used; the old one
+/// then stays. The requests of one search step are evaluated as one batch.
+pub fn executor_main_prewarmed(
+    net_receiver: Receiver<NetSource>,
+    tensor_receiver: Receiver<Packet>,
+    max_batch_size: usize,
+    evals_per_sec_sender: Option<Sender<CollectorMessage>>,
+    executor_ready_sender: Sender<bool>,
+    executor_id: usize,
+) {
+    run_executor(
+        net_receiver,
+        tensor_receiver,
+        max_batch_size,
+        evals_per_sec_sender,
+        Some(executor_ready_sender),
+        executor_id,
+        true,
+    )
+}
+
+fn run_executor<N: Into<NetSource>>(
+    net_receiver: Receiver<N>,
+    tensor_receiver: Receiver<Packet>,
+    max_batch_size: usize,
+    evals_per_sec_sender: Option<Sender<CollectorMessage>>,
+    executor_ready_sender: Option<Sender<bool>>,
+    executor_id: usize,
+    prewarm: bool,
 ) {
     let mut graph_disconnected = false;
     let mut network: Option<Net> = None;
@@ -399,13 +563,29 @@ pub fn executor_main(
     let mut buffers: Option<BatchBuffers> = None;
     let mut half_precision: Option<bool> = None; // checked on each network's first batch
     let mut stats = ExecutorStats::new();
+    // with `prewarm`: the network being warmed up arrives here
+    let (warm_send, warm_recv) = flume::bounded::<Option<Box<WarmNet>>>(1);
+    let mut warming_up = false;
 
     thread::scope(|s| {
         let _ = s
             .builder()
             .name(format!("executor-wait-{}", executor_id).to_string())
             .spawn(move |_| {
-                handle_requests(handler_send, tensor_receiver, max_batch_size);
+                if prewarm {
+                    let collect = |receiver: &Receiver<Packet>, max_batch_size: usize| {
+                        // the time to collect is not interesting for the few requests of a game
+                        collect_group(receiver, max_batch_size).map(|batch| (batch, Duration::ZERO))
+                    };
+                    handle_requests(handler_send, tensor_receiver, max_batch_size, collect);
+                } else {
+                    handle_requests(
+                        handler_send,
+                        tensor_receiver,
+                        max_batch_size,
+                        collect_batch_timed,
+                    );
+                }
             })
             .unwrap();
 
@@ -413,10 +593,14 @@ pub fn executor_main(
             let mut selector = Selector::new();
             // begin_event_with_color("waiting_for_job", CL_ORANGE);
             let wait_start = Instant::now();
-            assert!(network.is_some() || !graph_disconnected);
+            assert!(network.is_some() || warming_up || !graph_disconnected);
 
-            if !graph_disconnected {
-                selector = selector.recv(&net_receiver, Message::NewNetwork);
+            if warming_up {
+                selector = selector.recv(&warm_recv, |net| Message::WarmNetwork(net.unwrap()));
+            } else if !graph_disconnected {
+                selector = selector.recv(&net_receiver, |net| {
+                    Message::NewNetwork(net.map(Into::into))
+                });
                 waiting_for_batch_debugger.record("waiting_for_batch", &thread_name);
             }
 
@@ -429,8 +613,42 @@ pub fn executor_main(
 
             match message {
                 Message::StopServer => break,
+                Message::NewNetwork(Ok(graph)) if prewarm => {
+                    warming_up = true;
+                    let warm_send = warm_send.clone();
+                    s.builder()
+                        .name(format!("executor-warm-up-{executor_id}"))
+                        .spawn(move |_| {
+                            let load = || WarmNet::load(&graph, max_batch_size, executor_id);
+                            let net = catch_unwind(AssertUnwindSafe(load)).ok().map(Box::new);
+                            let _ = warm_send.send(net);
+                        })
+                        .unwrap();
+                }
+                Message::WarmNetwork(warm) => {
+                    warming_up = false;
+                    let usable = warm.is_some();
+                    if let Some(mut warm) = warm {
+                        // libtorch keeps some GPU state per thread, so run once on this one too
+                        warm.run(&warm_up_positions(1));
+                        half_precision = Some(warm.half);
+                        buffers = Some(warm.buffers);
+                        network = Some(warm.net);
+                        if evals_per_sec_sender.is_some() {
+                            println!(
+                                "[Executor {executor_id}] new net in use, warmed up for batches of \
+                                 1 to {max_batch_size}"
+                            );
+                        }
+                    } else {
+                        eprintln!("[Executor {executor_id}] the new net could not be used");
+                    }
+                    if let Some(sender) = &executor_ready_sender {
+                        sender.send(usable).unwrap();
+                    }
+                }
                 Message::NewNetwork(Ok(graph)) => {
-                    handle_new_graph(&mut network, Some(graph.into()), &thread_name, executor_id);
+                    handle_new_graph(&mut network, Some(graph), &thread_name, executor_id);
                     half_precision = None;
                     if evals_per_sec_sender.is_some() {
                         let folded = network.as_ref().is_some_and(Net::batch_norm_folded);
@@ -556,7 +774,12 @@ pub fn executor_static(
         s.builder()
             .name(format!("executor-wait-{}", 0).to_string()) // TODO placeholder
             .spawn(move |_| {
-                handle_requests(handler_send, tensor_receiver, max_batch_size);
+                handle_requests(
+                    handler_send,
+                    tensor_receiver,
+                    max_batch_size,
+                    collect_batch_timed,
+                );
             })
             .unwrap();
 
@@ -574,7 +797,7 @@ pub fn executor_static(
                 Message::NewNetwork(_) => {
                     unreachable!(); // handle new network message if needed
                 }
-                Message::JobTensor(_) => {}
+                Message::JobTensor(_) | Message::WarmNetwork(_) => {}
                 Message::JobTensorExecutor(job) => {
                     let job = job.expect("JobTensor should be available");
                     let network = network.as_mut().expect("Network should be available");
@@ -622,10 +845,10 @@ pub fn executor_static(
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_batch, collect_rest, evaluate, half_precision_is_safe, output_difference,
-        set_autocast, BatchBuffers, INPUT_LEN,
+        collect_batch, collect_group, collect_rest, evaluate, executor_main_prewarmed, half_precision_is_safe, output_difference,
+        set_autocast, warm_up_until_steady, BatchBuffers, Packet, ReturnMessage, INPUT_LEN,
     };
-    use crate::mcts_trainer::Net;
+    use crate::mcts_trainer::{Net, NetSource};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -807,5 +1030,118 @@ mod tests {
         assert_eq!(output_difference((&value, &policy), (&value, &overflowed), 1), None);
         let nan = [f32::NAN, 1.0, 2.0, 3.0, 40.0];
         assert_eq!(output_difference((&value, &policy), (&nan, &policy), 1), None);
+    }
+
+    /// A request and the channel its answer arrives on.
+    fn request(step_size: usize) -> (Packet, flume::Receiver<ReturnMessage>) {
+        let (resender, answer) = flume::bounded(1);
+        let job = vec![1.0; INPUT_LEN];
+        let id = String::new();
+        (Packet { job, resender, id, step_size }, answer)
+    }
+
+    #[test]
+    fn a_step_sent_one_request_at_a_time_becomes_one_batch() {
+        let (send, recv) = flume::unbounded();
+        let sender = thread::spawn(move || {
+            for i in 0..20 {
+                send.send(request(if i == 0 { 20 } else { 0 }).0).unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_micros(100) {} // slower than the collector
+            }
+            send
+        });
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 20);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn steps_of_two_games_sent_at_the_same_time_become_one_batch() {
+        let (send, recv) = flume::unbounded();
+        // the first game's step is complete while the second game is still sending
+        for step_size in [5, 4, 0, 0, 0, 0] {
+            send.send(request(step_size).0).unwrap();
+        }
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            for _ in 0..3 {
+                send.send(request(0).0).unwrap();
+            }
+            send
+        });
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 9);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn a_missing_rest_of_a_step_does_not_hold_up_a_batch() {
+        // the search was cancelled, or another executor took the rest
+        let (send, recv) = flume::unbounded();
+        send.send(request(8).0).unwrap();
+        let start = Instant::now();
+        assert_eq!(collect_group(&recv, 256).unwrap().len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(50), "{:?}", start.elapsed());
+        drop(send);
+    }
+
+    #[test]
+    fn warming_up_repeats_until_no_batch_size_is_slow() {
+        // the first two runs of each size are slow, as when libtorch still compiles the network
+        let mut runs = std::collections::HashMap::new();
+        warm_up_until_steady(&[1, 8, 64], |size| {
+            let run = runs.entry(size).or_insert(0);
+            *run += 1;
+            Duration::from_millis(if *run <= 2 { 3000 } else { 5 })
+        });
+        assert!(runs.len() == 3 && runs.values().all(|&n| n >= 4), "{runs:?}");
+
+        // a network that never settles must not keep the bot waiting for ever
+        let mut count = 0;
+        warm_up_until_steady(&[1], |_| {
+            count += 1;
+            Duration::from_millis(if count % 2 == 0 { 1 } else { 1000 })
+        });
+        assert!(count < 50);
+    }
+
+    #[test]
+    fn a_new_net_is_swapped_in_without_stopping_the_old_one() {
+        let path = |name: &str| {
+            let root = env!("CARGO_MANIFEST_DIR");
+            NetSource::Path(format!("{root}/../../tests/fixtures/{name}"))
+        };
+        let (net_send, net_recv) = flume::unbounded();
+        let (job_send, job_recv) = flume::unbounded();
+        let (ready_send, ready_recv) = flume::unbounded();
+        thread::spawn(move || executor_main_prewarmed(net_recv, job_recv, 8, None, ready_send, 0));
+        // the width of the policy output tells the two networks apart
+        let policy_width = || {
+            let (packet, answer) = request(1);
+            job_send.send(packet).unwrap();
+            let ReturnMessage::ReturnMessage(answer) =
+                answer.recv_timeout(Duration::from_secs(60)).expect("no answer");
+            answer.unwrap().packet.1.len()
+        };
+        let wait = Duration::from_secs(60);
+
+        net_send.send(path("echo_net.ts")).unwrap();
+        assert!(ready_recv.recv_timeout(wait).unwrap());
+        let first = policy_width();
+        assert_ne!(first, 10);
+
+        // a net that cannot be loaded leaves the old one playing
+        net_send.send(path("missing.ts")).unwrap();
+        assert!(!ready_recv.recv_timeout(wait).unwrap());
+        assert_eq!(policy_width(), first);
+
+        net_send.send(path("half_net.ts")).unwrap();
+        while ready_recv.is_empty() {
+            policy_width(); // answered all the time
+        }
+        assert!(ready_recv.recv().unwrap());
+        assert_eq!(policy_width(), 10);
+
+        // the executor exits the process once its channels close, so keep them open
+        std::mem::forget((net_send, job_send));
     }
 }

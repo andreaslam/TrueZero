@@ -258,6 +258,7 @@ fn run_test(
                             job: input.clone(),
                             resender: tx,
                             id: id.to_string(),
+                            step_size: 1,
                         })
                         .unwrap();
 
@@ -293,6 +294,7 @@ fn run_test(
                             job: input.clone(),
                             resender: tx,
                             id: id.to_string(),
+                            step_size: 1,
                         })
                         .unwrap();
 

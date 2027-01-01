@@ -6,17 +6,23 @@ use crate::{
     cache::CacheEntryKey,
     debug_print,
     decoder::{convert_board, eval_state, extract_policy},
-    executor::{executor_static, Message, Packet},
-    mcts::get_move,
+    executor::{executor_main_prewarmed, Packet},
+    mcts::{get_move_timed, TimeLimit},
     mcts_trainer::{EvalMode, Net, NetSource, TypeRequest::UCISearch},
     mvs::get_contents,
     settings::SearchSettings,
 };
-use cozy_chess::{Board, Color, Move, Piece, Square};
+use cozy_chess::{Board, Move, Piece, Square};
 use crossbeam::thread;
 use flume::{Receiver, Sender};
 use lru::LruCache;
-use std::{cmp::max, io, num::NonZeroUsize, panic, process, str::FromStr};
+use std::{
+    io,
+    num::NonZeroUsize,
+    panic, process,
+    str::FromStr,
+    time::{Duration, Instant},
+};
 use tch::{Kind, Tensor};
 use tokio::runtime::Runtime;
 const STARTPOS: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -25,8 +31,12 @@ const DEFAULT_CACHE_SIZE: usize = 64; // default cache size in megabytes
 
 // The `Threads` option: leaves gathered per search step using virtual loss, evaluated together
 // as one network batch. 1 is plain sequential MCTS.
-const DEFAULT_THREADS: usize = 8;
-const MAX_THREADS: usize = 256;
+// Small trees use fewer, see `leaves_in_flight`.
+const DEFAULT_THREADS: usize = 512;
+const MAX_THREADS: usize = 2048;
+
+/// Time lost per move outside the search (the GUI, pipes), in milliseconds.
+const MOVE_OVERHEAD: u64 = 50;
 
 fn parse_threads(value: &str, current: usize) -> usize {
     value
@@ -38,6 +48,7 @@ struct UCIRequest {
     board: BoardStack,
     tensor_exe_send: Sender<Packet>,
     search_settings: SearchSettings,
+    time_limit: Option<TimeLimit>,
     stop_signal: Receiver<UCIMsg>,
     cache_size: usize,
     cache_reset: bool,
@@ -70,65 +81,38 @@ fn mb_to_items(mb: usize) -> usize {
     (mb * 1000000) / (key_size + val_size)
 }
 
-pub fn time_to_nodes(
-    side_to_move: Color,
-    times: [Option<u64>; 2],
-    incs: [Option<u64>; 2],
-    movestogo: u64,
-    max_time: Option<u128>,
-) -> (Option<u128>, u128) {
-    let stm_num = match side_to_move {
-        Color::White => 0,
-        Color::Black => 1,
-    };
+/// Moves the rest of the game is assumed to take, when the clock does not say.
+pub const MOVES_TO_GO: u64 = 30;
 
-    let mut time: Option<u128> = None;
-    let mut nodes: u128 = 1600;
-
-    if let Some(t) = times[stm_num] {
-        let mut base = t / movestogo.max(1);
-
-        if let Some(i) = incs[stm_num] {
-            base += i * 3 / 4;
-        }
-
-        time = Some(base as u128);
-        nodes = time.unwrap() / 10;
-    }
-
-    nodes = max(1, nodes);
-
-    if let Some(max) = max_time {
-        time = Some(time.unwrap_or(u128::MAX).min(max));
-        nodes = time.unwrap() / 10;
-    }
-
-    if let Some(t) = time.as_mut() {
-        *t = t.saturating_sub(5);
-    }
-
-    (time, nodes)
+/// Time for one move, all in milliseconds: an equal share of the clock for each of the next
+/// `moves_to_go` moves, plus most of the increment, less the `overhead`: the time that passes on our
+/// clock outside the search.
+///
+/// Never more than half of what is left (4/5 before the clock is refilled): the increment is only
+/// added after the move, so a large one must not use up a clock that is almost empty.
+pub fn time_budget(clock: u64, increment: u64, moves_to_go: u64, overhead: u64) -> Duration {
+    let left = clock.saturating_sub(overhead);
+    let share = (clock / moves_to_go.max(1) + increment * 3 / 4).saturating_sub(overhead);
+    let most = if moves_to_go == 1 { left * 4 / 5 } else { left / 2 };
+    Duration::from_millis(share.min(most).max(1))
 }
+
+/// Visits a search makes when `go` gives no limit at all.
+const DEFAULT_VISITS: u128 = 1600;
+/// Visits after which a search on a clock ends even if it has time left, which bounds its memory
+/// (~4 KB per visit).
+pub const MAX_TIMED_VISITS: u128 = 200_000;
 
 /// Visit limit for a UCI `go` command.
 ///
-/// Invariant: an explicit `go nodes N` is honoured. When a clock or
-/// `movetime` is also given, the stricter of the two limits applies; with no
-/// limit at all the default from `time_to_nodes` (1600) is used.
-pub fn go_visit_limit(
-    explicit_nodes: Option<u128>,
-    side_to_move: Color,
-    times: [Option<u64>; 2],
-    incs: [Option<u64>; 2],
-    movestogo: u64,
-    max_time: Option<u128>,
-) -> u128 {
-    let (_, timed_nodes) = time_to_nodes(side_to_move, times, incs, movestogo, max_time);
-    let has_clock = times.iter().any(|t| t.is_some()) || max_time.is_some();
+/// Invariant: an explicit `go nodes N` is honoured. With a clock or `movetime` (`timed`) the time
+/// ends the search, so there is no other limit than `MAX_TIMED_VISITS`; with no limit at all the
+/// default is `DEFAULT_VISITS`.
+pub fn go_visit_limit(explicit_nodes: Option<u128>, timed: bool) -> u128 {
     match explicit_nodes {
-        Some(n) if has_clock => n.min(timed_nodes).max(1),
-        Some(n) => n.max(1),
-        None => timed_nodes,
+        Some(nodes) => nodes.max(1),
+        None if timed => MAX_TIMED_VISITS,
+        None => DEFAULT_VISITS,
     }
 }
 
@@ -143,7 +127,9 @@ pub fn run_uci(net_source: NetSource) {
     let stack = Vec::new();
 
     let net = Net::load(&net_source, None);
-    let (ctrl_sender, ctrl_recv) = flume::bounded::<Message>(1);
+    let (net_send, net_recv) = flume::bounded::<NetSource>(1);
+    let (ready_send, ready_recv) = flume::bounded::<bool>(1);
+    net_send.send(net_source).unwrap();
 
     let (cmd_send, cmd_recv) = flume::bounded::<UCIMsg>(1); // termination message
     let (tensor_exe_send, tensor_exe_recv) = flume::bounded::<Packet>(MAX_THREADS);
@@ -159,18 +145,23 @@ pub fn run_uci(net_source: NetSource) {
 
         s.builder()
             .name("thread-listener-uci".to_string())
-            .spawn(move |_| listen_to_user_inputs(cmd_send, user_input_send, ctrl_sender))
+            .spawn({
+                let cmd_recv = cmd_recv.clone();
+                move |_| listen_to_user_inputs(cmd_send, cmd_recv, user_input_send)
+            })
             .unwrap();
 
         // spawn permanent executor
         s.builder()
             .name("executor-uci".to_string())
             .spawn(move |_| {
-                executor_static(
-                    net_source,
+                executor_main_prewarmed(
+                    net_recv,
                     tensor_exe_recv,
-                    ctrl_recv.clone(),
                     MAX_THREADS,
+                    None,
+                    ready_send,
+                    0,
                 )
             })
             .unwrap();
@@ -196,6 +187,7 @@ pub fn run_uci(net_source: NetSource) {
                     stack,
                     net,
                     user_input_recv,
+                    ready_recv,
                 );
             })
             .unwrap();
@@ -212,7 +204,16 @@ fn uci_command_parse_loop(
     mut stack: Vec<u64>,
     net: Net,
     user_input_recv: Receiver<String>,
+    executor_ready: Receiver<bool>,
 ) {
+    // The first evaluations of a network are slow. They are made before the first search, while the
+    // GUI waits for `readyok`, and not on the clock of a game.
+    let mut ready = false;
+    let mut wait_until_ready = || {
+        if !ready {
+            ready = executor_ready.recv().unwrap_or(false);
+        }
+    };
     let mut cache_in_items = mb_to_items(DEFAULT_CACHE_SIZE); // cache size in number of items in `LruCache`
     let mut cache_reset = false;
     let mut threads = DEFAULT_THREADS;
@@ -229,6 +230,7 @@ fn uci_command_parse_loop(
             }
             "isready" => {
                 debug_print!("{}", &"Debug: Received 'isready' command".to_string());
+                wait_until_ready();
                 println!("readyok");
             }
             "ucinewgame" => {
@@ -237,6 +239,7 @@ fn uci_command_parse_loop(
             }
             "go" => {
                 debug_print!("{}", &"Debug: Received 'go' command".to_string());
+                wait_until_ready();
                 handle_go(
                     &commands,
                     &bs,
@@ -305,8 +308,8 @@ fn uci_command_parse_loop(
 
 fn listen_to_user_inputs(
     cmd_sender: Sender<UCIMsg>,
+    old_stops: Receiver<UCIMsg>,
     user_input_send: Sender<String>,
-    ctrl_sender: Sender<Message>,
 ) {
     loop {
         debug_print!("Debug: listen_to_user_inputs ready");
@@ -321,12 +324,16 @@ fn listen_to_user_inputs(
 
         match *commands.first().unwrap_or(&"oops") {
             "stop" => {
-                let _ = cmd_sender.send(UCIMsg::UCIStopMessage);
+                let _ = cmd_sender.try_send(UCIMsg::UCIStopMessage);
                 debug_print!("{}", &"Debug: Sent 'stop' command".to_string());
             }
             "quit" => {
-                ctrl_sender.send(Message::StopServer).unwrap();
                 process::exit(0);
+            }
+            // a `stop` that came after the last search had ended must not stop the next one
+            "go" => {
+                let _ = old_stops.try_recv();
+                user_input_send.send(input).unwrap()
             }
             _ => user_input_send.send(input).unwrap(),
         }
@@ -438,15 +445,16 @@ fn handle_go(
 ) {
     debug_print!("{}", &"Debug: Handling 'go' command".to_string());
 
+    let start = Instant::now();
     let mut finite_search = true;
 
     let mut explicit_nodes: Option<u128> = None;
-    let mut max_time = None;
+    let mut max_time: Option<u64> = None;
     let mut max_depth = 256;
 
     let mut times = [None; 2];
     let mut incs = [None; 2];
-    let mut movestogo = 30;
+    let mut movestogo = MOVES_TO_GO;
     let mut mode = "";
 
     for cmd in commands {
@@ -499,7 +507,7 @@ fn handle_go(
                     debug_print!("{}", &format!("Debug: Set 'binc' to {:?}", incs[1]));
                 }
                 "movestogo" => {
-                    movestogo = cmd.parse().unwrap_or(30);
+                    movestogo = cmd.parse().unwrap_or(MOVES_TO_GO);
                     debug_print!("{}", &format!("Debug: Set 'movestogo' to {}", movestogo));
                 }
                 _ => mode = "none",
@@ -508,14 +516,23 @@ fn handle_go(
     }
     debug_print!("mode: {}", mode);
 
-    let nodes = go_visit_limit(
-        explicit_nodes,
-        bs.board().side_to_move(),
-        times,
-        incs,
-        movestogo,
-        max_time,
-    );
+    let side = bs.board().side_to_move() as usize;
+    let clock = times[side]
+        .map(|clock| time_budget(clock, incs[side].unwrap_or(0), movestogo, MOVE_OVERHEAD));
+    let move_time = max_time
+        .map(|time| Duration::from_millis(time.saturating_sub(MOVE_OVERHEAD / 10).max(1)));
+    let time_limit = match (clock, move_time) {
+        _ if !finite_search => None,
+        (Some(clock), move_time) => Some(move_time.map_or(clock, |time| time.min(clock))),
+        (None, move_time) => move_time,
+    }
+    .map(|budget| TimeLimit {
+        start,
+        budget,
+        // `movetime` and `nodes` ask for that much search, a clock for a good move
+        stop_early: max_time.is_none() && explicit_nodes.is_none(),
+    });
+    let nodes = go_visit_limit(explicit_nodes, time_limit.is_some());
 
     let m_settings = MovesLeftSettings {
         moves_left_weight: 0.03,
@@ -559,6 +576,7 @@ fn handle_go(
         board: bs.clone(),
         tensor_exe_send: tensor_exe_send.clone(),
         search_settings: settings,
+        time_limit,
         stop_signal: cmd_receiver.clone(),
         cache_size: cache_size.max(1),
         cache_reset,
@@ -600,10 +618,11 @@ fn job_listener(job_receiver: Receiver<UCIRequest>, finished_move_sender: Sender
                 }
                 let castling_board = search_request.board.clone();
                 let (mut best_move, _, _, _, _) = rt.block_on(async {
-                    get_move(
+                    get_move_timed(
                         search_request.board,
                         search_request.tensor_exe_send,
                         search_request.search_settings,
+                        search_request.time_limit,
                         Some(search_request.stop_signal),
                         &mut cache,
                     )

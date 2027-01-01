@@ -141,10 +141,15 @@ cd src/rust
 cargo run --bin lichess --release
 ```
 
-The bot waits until the first network is loaded, then accepts incoming
+The bot waits until the first network is loaded and warmed up (the first evaluations of
+a network are slow), then accepts incoming
 standard-chess challenges, offers a rematch after each game, and challenges
 randomly chosen online bots whenever it has no game in progress. Later
-networks are loaded as the server sends them.
+networks are loaded and warmed up in the background as the server sends them; games use
+the previous network until then.
+
+Each move is searched for a share of the clock. All games together keep up to
+`LEAVES_IN_FLIGHT` (2048, in `lichess/game.rs`) positions in evaluation.
 
 **Training on Lichess games is off by default.** The bot then only plays: it
 searches without exploration noise and sends no games to the server. To use
