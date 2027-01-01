@@ -1441,9 +1441,12 @@ fn t3_leaves_in_flight_grow_with_the_tree() {
 /// T4. A forced move is played at once, and a search ends when no other move can catch up.
 #[test]
 fn t4_a_settled_search_stops_early() {
+    let (_, time) = timed_search(QUIET_FEN, 300, 1, true);
+    assert!(time.as_millis() >= 200, "nothing is settled, but it stopped after {time:?}");
+    // Black mates with Qf1: once that has most visits, the rest of the time cannot change it
+    let (_, time) = timed_search("7k/8/8/8/8/8/5q2/7K b - - 0 1", 600, 1, true);
+    assert!(time.as_millis() < 500, "a mate in one took {time:?}");
     // the king in the corner has one legal move
-    let (_, time) = timed_search("7k/8/8/8/8/8/5q2/7K b - - 0 1", 300, 1, true);
-    assert!(time.as_millis() >= 200, "Black has many moves, stopped after {time:?}");
     let (_, time) = timed_search("k7/8/8/8/8/8/r7/7K w - - 0 1", 2_000, 1, true);
     assert!(time.as_millis() < 500, "one legal move took {time:?}");
 }
@@ -1453,9 +1456,9 @@ fn t4_a_settled_search_stops_early() {
 #[test]
 fn t5_time_budget_is_a_safe_share_of_the_clock() {
     use crate::uci::time_budget;
-    // 1+0 and 3+2, 30 moves to go, 50 ms lost per move
-    assert_eq!(time_budget(60_000, 0, 30, 50).as_millis(), 2_000);
-    assert_eq!(time_budget(180_000, 2_000, 30, 50).as_millis(), 7_500);
+    // 1+0 and 3+2, 30 moves to go; of each move's share, 50 ms pass outside the search
+    assert_eq!(time_budget(60_000, 0, 30, 50).as_millis(), 1_950);
+    assert_eq!(time_budget(180_000, 2_000, 30, 50).as_millis(), 7_450);
     for clock in [0, 1, 20, 60, 100, 500, 1_000, 10_000, 600_000] {
         for increment in [0, 1_000, 30_000] {
             for moves_to_go in [0, 1, 2, 30] {
