@@ -10,7 +10,7 @@ use flume::Sender;
 use futures_util::StreamExt;
 use litchee::{
     api::gameplay::{
-        board::LichessIncomingEvent,
+        board::{LichessGameEventInfo, LichessIncomingEvent},
         challenges::{
             LichessChallenge, LichessChallengeColor, LichessChallengeStatus, LichessTimeControl,
         },
@@ -48,6 +48,11 @@ const BOT_DAILY_CAP_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// challenged.
 const MAX_GAMES_PER_OPPONENT: usize = 3;
 const OPPONENT_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// How long the rating changes from games against a bot decide whether we play it again
+/// (`Bot::rating_to_gain`).
+const RATING_CHANGE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Longest wait for Lichess to report the rating change of a finished game.
+const RATING_CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Game slots kept free for human challengers: bot challenges and matchmaking only use the
 /// other `MAX_CONCURRENT_GAMES - HUMAN_RESERVED_SLOTS` slots.
 const HUMAN_RESERVED_SLOTS: usize = 1;
@@ -67,8 +72,18 @@ pub struct Bot {
     games: Mutex<HashSet<String>>,
     /// End times of recent finished games, keyed by lowercase opponent name.
     opponent_games: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Recent rating changes, as Lichess reported them.
+    rating_changes: Mutex<Vec<RatingChange>>,
     /// Outgoing challenges are held back until this time after a rate limit.
     challenge_pause: Mutex<ChallengePause>,
+}
+
+struct RatingChange {
+    game: String,
+    /// Lowercase.
+    opponent: String,
+    change: i64,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -81,6 +96,53 @@ struct ChallengePause {
 impl Bot {
     pub fn active_games(&self) -> usize {
         self.games.lock().unwrap().len()
+    }
+
+    /// Records the change of our rating from a `gameFinish` event; 0 for a casual game.
+    pub fn note_rating_change(&self, game: &LichessGameEventInfo) {
+        let opponent = game.other.get("opponent").and_then(|o| o["id"].as_str());
+        let (Some(id), Some(opponent)) = (&game.game_id, opponent) else {
+            return;
+        };
+        let change = game.other.get("ratingDiff").and_then(|diff| diff.as_i64());
+        let mut changes = self.rating_changes.lock().unwrap();
+        changes.retain(|change| change.at.elapsed() < RATING_CHANGE_WINDOW);
+        changes.push(RatingChange {
+            game: id.clone(),
+            opponent: opponent.to_lowercase(),
+            change: change.unwrap_or(0),
+            at: Instant::now(),
+        });
+    }
+
+    /// Whether to play the bot `opponent` again: our recent games against it raised our rating in
+    /// total, or there are none.
+    pub fn rating_to_gain(&self, opponent: &str) -> bool {
+        let opponent = opponent.to_lowercase();
+        let changes = self.rating_changes.lock().unwrap();
+        let changes: Vec<i64> = changes
+            .iter()
+            .filter(|c| c.opponent == opponent && c.at.elapsed() < RATING_CHANGE_WINDOW)
+            .map(|c| c.change)
+            .collect();
+        changes.is_empty() || changes.iter().sum::<i64>() > 0
+    }
+
+    /// Waits for the rating change of `game`, which Lichess reports just after the game ends.
+    /// Returns `None` if it does not come.
+    pub async fn rating_change(&self, game: &str) -> Option<i64> {
+        let start = Instant::now();
+        while start.elapsed() < RATING_CHANGE_TIMEOUT {
+            let change = {
+                let changes = self.rating_changes.lock().unwrap();
+                changes.iter().find(|c| c.game == game).map(|c| c.change)
+            };
+            if change.is_some() {
+                return change;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        None
     }
 
     /// Records a finished game against `opponent`.
@@ -164,6 +226,7 @@ pub async fn run(
         max_games: config.max_concurrent_games,
         games: Mutex::new(HashSet::new()),
         opponent_games: Mutex::new(HashMap::new()),
+        rating_changes: Mutex::new(Vec::new()),
         challenge_pause: Mutex::new(ChallengePause::default()),
     });
 
@@ -189,6 +252,9 @@ async fn event_loop(bot: Arc<Bot>) -> Result<(), BoxError> {
                                 (Some(id), Some(color)) => start_game(&bot, id, color).await,
                                 _ => eprintln!("[Lichess] gameStart without id or colour."),
                             }
+                        }
+                        Ok(LichessIncomingEvent::GameFinish { game }) => {
+                            bot.note_rating_change(&game)
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -240,7 +306,9 @@ async fn handle_challenge(bot: &Bot, challenge: &LichessChallenge) {
     } else if !has_real_time_clock(challenge) {
         Some("timeControl")
     } else if bot.active_games() >= slots
-        || challenger_name.is_some_and(|name| bot.opponent_limit_reached(name))
+        || challenger_name.is_some_and(|name| {
+            bot.opponent_limit_reached(name) || (from_bot && !bot.rating_to_gain(name))
+        })
     {
         Some("later")
     } else {
@@ -373,7 +441,8 @@ async fn challenge_online_bots(
             Ok(user)
                 if !user.username.eq_ignore_ascii_case(&bot.username)
                     && !last_challenged.contains_key(&user.username)
-                    && !bot.opponent_limit_reached(&user.username) =>
+                    && !bot.opponent_limit_reached(&user.username)
+                    && bot.rating_to_gain(&user.username) =>
             {
                 candidates.push(user.username)
             }
@@ -426,6 +495,7 @@ mod tests {
             max_games: 1,
             games: Mutex::new(HashSet::new()),
             opponent_games: Mutex::new(HashMap::new()),
+            rating_changes: Mutex::new(Vec::new()),
             challenge_pause: Mutex::new(ChallengePause::default()),
         }
     }
@@ -440,6 +510,45 @@ mod tests {
         bot.record_game("somebot");
         assert!(bot.opponent_limit_reached("SOMEBOT"));
         assert!(!bot.opponent_limit_reached("OtherBot"));
+    }
+
+    /// Whether we play on against a bot after games in which Lichess changed our rating like this
+    /// (`None`: a casual game).
+    fn plays_on(changes: &[Option<i32>]) -> bool {
+        let bot = test_bot();
+        for (game, change) in changes.iter().enumerate() {
+            let mut json = serde_json::json!({
+                "gameId": format!("game{game}"),
+                "color": "white",
+                "opponent": {"id": "rival", "username": "Rival", "rating": 1900}
+            });
+            if let Some(change) = change {
+                json["ratingDiff"] = (*change).into();
+            }
+            bot.note_rating_change(&serde_json::from_value(json).unwrap());
+        }
+        bot.rating_to_gain("Rival")
+    }
+
+    #[test]
+    fn plays_a_bot_again_only_while_our_rating_rises() {
+        assert!(plays_on(&[]), "not played yet");
+        assert!(plays_on(&[Some(12)]), "won");
+        assert!(plays_on(&[Some(4)]), "drew with a stronger bot");
+        assert!(plays_on(&[Some(11), Some(-3)]), "still ahead over both games");
+        assert!(!plays_on(&[Some(-1)]), "lost to a much stronger bot");
+        assert!(!plays_on(&[Some(5), Some(-6)]), "behind over both games");
+        assert!(!plays_on(&[Some(0)]), "beat a bot too weak to gain from");
+        assert!(!plays_on(&[None]), "casual: no rating to gain");
+    }
+
+    #[test]
+    fn rating_changes_are_per_opponent() {
+        let bot = test_bot();
+        let game = r#"{"gameId":"g","ratingDiff":-6,"opponent":{"id":"rival","username":"Rival"}}"#;
+        bot.note_rating_change(&serde_json::from_str(game).unwrap());
+        assert!(!bot.rating_to_gain("RIVAL"));
+        assert!(bot.rating_to_gain("stranger"));
     }
 
     fn challenge_with_time_control(time_control: &str) -> LichessChallenge {

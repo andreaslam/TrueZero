@@ -143,7 +143,8 @@ cargo run --bin lichess --release
 
 The bot waits until the first network is loaded and warmed up (the first evaluations of
 a network are slow), then accepts incoming
-standard-chess challenges, offers a rematch after each game, and challenges
+standard-chess challenges, offers a rematch after each game (to a bot only while
+our games against it raise our rating), and challenges
 randomly chosen online bots whenever it has no game in progress. Later
 networks are loaded and warmed up in the background as the server sends them; games use
 the previous network until then.
