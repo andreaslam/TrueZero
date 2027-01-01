@@ -46,11 +46,16 @@ const MOVE_OVERHEAD_MS: u64 = 150;
 /// stuck GPU does not lose the game on time.
 const SEARCH_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 
-/// Accept a draw offer, or offer a draw, when our clock is this low.
+/// Want a draw at any evaluation when our clock is this low and the opponent has at least as much.
 const DRAW_LOW_TIME_MS: i64 = 10_000;
-/// Accept a draw offer, or offer a draw, when our evaluation (-1 to 1, from our point of view)
-/// is at most this.
+/// Otherwise want a draw when our evaluation (-1 to 1, from our point of view) is at most this.
 const DRAW_MAX_VALUE: f32 = 0.0;
+/// Below this time the opponent may lose on time, so a draw is worth less to us.
+const OPPONENT_LOW_TIME_MS: f32 = 20_000.0;
+/// How much worse than `DRAW_MAX_VALUE` we play on for that, at most.
+const MAX_TIME_TOLERANCE: f32 = 0.8;
+/// The increment counts as this many moves of extra time: with one, hardly anybody runs out.
+const INCREMENT_MOVES: i64 = 10;
 
 const MOVE_ATTEMPTS: u32 = 3;
 const STREAM_MAX_RECONNECTS: u32 = 10;
@@ -171,20 +176,19 @@ impl Game<'_> {
             return Ok(false);
         }
 
-        let our_time_ms = match self.us {
-            Color::White => state.wtime,
-            Color::Black => state.btime,
-        };
-        let low_on_time = !is_unlimited(state) && our_time_ms <= DRAW_LOW_TIME_MS;
+        let can_win = bs.board().colors(self.us).len() > 1;
+        let draw_max_value = draw_max_value(state, self.us, can_win);
         let draw_offered = match self.us {
             Color::White => state.bdraw,
             Color::Black => state.wdraw,
         }
         .unwrap_or(false);
 
-        if draw_offered && low_on_time && self.accept_draw().await {
+        if draw_offered && draw_max_value.is_none() && self.accept_draw().await {
             return Ok(false);
         }
+
+        let draw_wanted = |value: f32| draw_max_value.map_or(true, |max| value <= max);
 
         let search = if bs.is_terminal() {
             // drawn by our rules (repetition, 50 moves), but Lichess waits for a claim
@@ -213,7 +217,7 @@ impl Game<'_> {
                 position,
                 time,
             } => {
-                if draw_offered && value <= DRAW_MAX_VALUE && self.accept_draw().await {
+                if draw_offered && draw_wanted(value) && self.accept_draw().await {
                     return Ok(false);
                 }
                 let visits = position.zero_visits;
@@ -224,7 +228,7 @@ impl Game<'_> {
         };
 
         let uci = check_castling_move_on_output(&bs, mv).to_string();
-        let offer_draw = value <= DRAW_MAX_VALUE || low_on_time;
+        let offer_draw = draw_wanted(value);
         for attempt in 1..=MOVE_ATTEMPTS {
             match self
                 .bot
@@ -493,10 +497,30 @@ fn move_without_search(
         .map(|(mv, _)| mv)
 }
 
-/// stub
-fn draw_max_value(state: &LichessGameState, us: Color, _can_win: bool) -> Option<f32> {
-    let clock = if us == Color::White { state.wtime } else { state.btime };
-    (clock > DRAW_LOW_TIME_MS).then_some(DRAW_MAX_VALUE)
+/// The highest evaluation, from our point of view, at which we want a draw; `None` if we want one
+/// whatever the evaluation.
+///
+/// The less time the opponent has, in itself and compared with us, the worse a position we play
+/// on. That only makes sense if we can win on time: with a bare king (`can_win` is false) the game
+/// is a draw when the opponent's time runs out.
+fn draw_max_value(state: &LichessGameState, us: Color, can_win: bool) -> Option<f32> {
+    if is_unlimited(state) {
+        return Some(DRAW_MAX_VALUE);
+    }
+    let (ours, theirs, their_increment) = match us {
+        Color::White => (state.wtime, state.btime, state.binc),
+        Color::Black => (state.btime, state.wtime, state.winc),
+    };
+    if ours <= DRAW_LOW_TIME_MS && (theirs >= ours || !can_win) {
+        return None;
+    }
+    if !can_win {
+        return Some(DRAW_MAX_VALUE);
+    }
+    let theirs = (theirs + INCREMENT_MOVES * their_increment).max(0) as f32;
+    let low = (1.0 - theirs / OPPONENT_LOW_TIME_MS).max(0.0);
+    let lower_than_ours = (1.0 - theirs / ours.max(1) as f32).max(0.0);
+    Some(DRAW_MAX_VALUE - MAX_TIME_TOLERANCE * low * lower_than_ours)
 }
 
 /// Replays a Lichess game into a `BoardStack`, keeping the history needed to detect repetitions.
