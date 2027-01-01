@@ -493,6 +493,12 @@ fn move_without_search(
         .map(|(mv, _)| mv)
 }
 
+/// stub
+fn draw_max_value(state: &LichessGameState, us: Color, _can_win: bool) -> Option<f32> {
+    let clock = if us == Color::White { state.wtime } else { state.btime };
+    (clock > DRAW_LOW_TIME_MS).then_some(DRAW_MAX_VALUE)
+}
+
 /// Replays a Lichess game into a `BoardStack`, keeping the history needed to detect repetitions.
 ///
 /// Lichess keeps playing after positions our rules call drawn until a player claims the draw.
@@ -592,6 +598,51 @@ mod tests {
             r#"{{"type":"gameState","moves":"","wtime":{wtime},"btime":30000,"winc":{winc},"binc":0,"status":"started"}}"#
         ))
         .unwrap()
+    }
+
+    /// `draw_max_value` for White with these clocks (ms) and increment (ms).
+    fn draw_limit(ours: i64, theirs: i64, increment: i64, can_win: bool) -> Option<f32> {
+        let mut state = state(ours, increment);
+        (state.btime, state.binc) = (theirs, increment);
+        let limit = draw_max_value(&state, Color::White, can_win);
+        // the same clocks seen from the other side
+        (state.wtime, state.btime) = (theirs, ours);
+        assert_eq!(draw_max_value(&state, Color::Black, can_win), limit);
+        limit
+    }
+
+    #[test]
+    fn a_draw_is_wanted_when_not_better_if_nobody_is_short_of_time() {
+        assert_eq!(draw_limit(60_000, 60_000, 0, true), Some(0.0));
+        assert_eq!(draw_limit(600_000, 40_000, 0, true), Some(0.0));
+    }
+
+    #[test]
+    fn the_less_time_the_opponent_has_the_worse_a_position_we_play_on() {
+        let limits = [20_000, 15_000, 10_000, 5_000, 1_000]
+            .map(|theirs| draw_limit(40_000, theirs, 0, true).unwrap());
+        assert!(limits.windows(2).all(|pair| pair[1] < pair[0]), "{limits:?}");
+        assert!(limits[2] < -0.2 && limits[4] < -0.6, "{limits:?}");
+        // a lost position is not worth a try at any clock
+        assert!(draw_limit(600_000, 1, 0, true).unwrap() >= -0.8);
+    }
+
+    #[test]
+    fn short_of_time_ourselves_we_want_a_draw_unless_the_opponent_has_even_less() {
+        assert_eq!(draw_limit(5_000, 60_000, 0, true), None);
+        assert_eq!(draw_limit(5_000, 5_000, 0, true), None);
+        assert!(draw_limit(8_000, 2_000, 0, true).unwrap() < 0.0);
+    }
+
+    #[test]
+    fn nobody_plays_for_time_with_an_increment_or_a_bare_king() {
+        assert_eq!(draw_limit(60_000, 5_000, 2_000, true), Some(0.0));
+        assert_eq!(draw_limit(60_000, 1_000, 0, false), Some(0.0));
+    }
+
+    #[test]
+    fn games_without_a_clock_have_no_time_trouble() {
+        assert_eq!(draw_limit(0, 0, 0, true), Some(0.0));
     }
 
     #[test]
